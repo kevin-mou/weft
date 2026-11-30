@@ -8,20 +8,20 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, test } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../src/phase1/contract.js";
-import { Queue, workerLock } from "../src/phase1/store.js";
-import { reviewProfile } from "../src/phase1/review.js";
+import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../src/contracts/review.js";
+import { Queue, workerLock } from "../src/core/queue.js";
+import { reviewProfile } from "../src/review/runner.js";
 import { runProcess } from "../src/adapters/spawn.js";
-import { aggregate, type StoredResult } from "../src/phase2/aggregate.js";
-import { decide } from "../src/phase2/policy.js";
-import { normalizeProposalResult } from "../src/phase3/proposals.js";
-import { checkExitCode, parseCheckArgs } from "../src/phase3/ci.js";
-import { evidenceSandboxSupported, runEvidence } from "../src/phase3/evidence.js";
-import { cases } from "./cases.js";
+import { aggregate, type StoredResult } from "../src/review/aggregate.js";
+import { decide } from "../src/review/policy.js";
+import { normalizeProposalResult } from "../src/proposals/index.js";
+import { checkExitCode, parseCheckArgs } from "../src/ci/index.js";
+import { evidenceSandboxSupported, runEvidence } from "../src/evidence/index.js";
+import { cases } from "../benchmark/cases.js";
 
 let temp: string | undefined;
 function fixture() {
-  temp = mkdtempSync(path.join(os.tmpdir(), "weft-phase1-test-"));
+  temp = mkdtempSync(path.join(os.tmpdir(), "weft-test-"));
   const workspace = path.join(temp, "repo");
   const home = path.join(temp, "home");
   mkdirSync(workspace);
@@ -545,7 +545,7 @@ test("crash after spawn but before process registration fails closed", async () 
   const handle = queue.submit(request);
   let crashedGroup: number | undefined;
   try {
-    const store = pathToFileURL(path.resolve("dist/src/phase1/store.js")).href;
+    const store = pathToFileURL(path.resolve("dist/src/core/queue.js")).href;
     const launcher = pathToFileURL(path.resolve("dist/src/adapters/spawn.js")).href;
     const program = `
       import { writeSync } from "node:fs";
@@ -1719,7 +1719,7 @@ process.stdout.write(String(Boolean(${sample.check})));\n`);
 
 test.skipIf(!process.env.WEFT_LIVE_REVIEW)("live benchmark comparison covers every case", () => {
   const tsx = path.resolve("node_modules/tsx/dist/cli.mjs");
-  const run = spawnSync(process.execPath, [tsx, "review/compare.ts"], {
+  const run = spawnSync(process.execPath, [tsx, "benchmark/compare.ts"], {
     cwd: process.cwd(), env: { ...process.env }, encoding: "utf8",
     timeout: 580_000, maxBuffer: 16 * 1024 * 1024,
   });

@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { WORK_DIR } from "./config.js";
 import { buildReviewInput, reviewResultSchema } from "./schema.js";
-import { writeSeatbeltProfile } from "../src/adapters/seatbelt.js";
+import { writeSeatbeltProfile } from "../../src/adapters/seatbelt.js";
 
 export interface FixtureRepo {
   name: string;

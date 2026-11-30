@@ -5,18 +5,18 @@ import path from "node:path";
 import {
   freeze, resolutionSchema, rereviewSchema, retrySchema, submitSchema,
   type PreviousFinding, type PreviousReview, type Rereview, type ReviewInput, type Reviewer, type Submit,
-} from "./contract.js";
-import { aggregate, type Aggregation, type AggregationJob, type StoredResult } from "../phase2/aggregate.js";
-import { allProfiles, criteriaProfile, type CriteriaProfile, type Criterion } from "../phase2/catalog.js";
-import { decide, type PriorResolutionSummary } from "../phase2/policy.js";
-import { profileDeleteSchema, profileUpsertSchema, type ProfileDelete, type ProfileUpsert, type RuntimeProfile } from "../phase3/catalog.js";
-import { compareSchema, compareReviews } from "../phase3/compare.js";
-import type { ReviewRecord } from "../phase3/record.js";
-import { statsSchema, summarize } from "../phase3/stats.js";
+} from "../contracts/review.js";
+import { aggregate, type Aggregation, type AggregationJob, type StoredResult } from "../review/aggregate.js";
+import { allProfiles, criteriaProfile, type CriteriaProfile, type Criterion } from "../catalog/builtin.js";
+import { decide, type PriorResolutionSummary } from "../review/policy.js";
+import { profileDeleteSchema, profileUpsertSchema, type ProfileDelete, type ProfileUpsert, type RuntimeProfile } from "../catalog/profiles.js";
+import { compareSchema, compareReviews } from "../analysis/compare.js";
+import type { ReviewRecord } from "../analysis/record.js";
+import { statsSchema, summarize } from "../analysis/stats.js";
 import {
   aggregateProposals, decideProposals, freezeProposals, proposalComparisonSchema,
   type ProposalComparison, type ProposalJobResult,
-} from "../phase3/proposals.js";
+} from "../proposals/index.js";
 
 type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "timed_out";
 type SessionStatus = JobStatus | "incomplete";

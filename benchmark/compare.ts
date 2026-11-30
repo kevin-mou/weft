@@ -3,13 +3,13 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { freeze, submitSchema, type Reviewer } from "../src/phase1/contract.js";
-import { review } from "../src/phase1/review.js";
+import { freeze, submitSchema, type Reviewer } from "../src/contracts/review.js";
+import { review } from "../src/review/runner.js";
 import { cases } from "./cases.js";
 
 async function main() {
   if (!process.env.WEFT_CODEX_AUTH_FILE) throw new Error("Set WEFT_CODEX_AUTH_FILE before running the comparison");
-  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "weft-phase2-")));
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "weft-benchmark-")));
   const state = path.join(root, "state");
   mkdirSync(state);
   const selected = process.argv.slice(2);

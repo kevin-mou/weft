@@ -4,10 +4,10 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { gateway } from "./phase1/gateway.js";
-import { Queue } from "./phase1/store.js";
-import { worker } from "./phase1/worker.js";
-import { checkSummary, parseCheckArgs, runCheck } from "./phase3/ci.js";
+import { gateway } from "./gateway.js";
+import { Queue } from "./core/queue.js";
+import { worker } from "./core/worker.js";
+import { checkSummary, parseCheckArgs, runCheck } from "./ci/index.js";
 
 const PROFILE_MODES = ["profiles", "profile-upsert", "profile-delete"];
 

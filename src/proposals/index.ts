@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { criteriaProfile, type CriteriaProfile } from "../phase2/catalog.js";
+import { criteriaProfile, type CriteriaProfile } from "../catalog/builtin.js";
 import {
   diffArtifact, reviewerSchema, revisionSchema,
   type ReviewInput, type ProposalArtifact,
-} from "../phase1/contract.js";
+} from "../contracts/review.js";
 
 export const proposalComparisonSchema = z.strictObject({
   base_revision: revisionSchema,

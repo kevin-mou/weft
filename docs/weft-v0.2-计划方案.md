@@ -459,7 +459,7 @@ Phase 2 聚合匹配键：`artifact_id + rule_id/category + location_overlap`；
 | 5 | 环境变量隔离 | 在 Worker 环境设置白名单外的哨兵变量，探针直接检查实际子进程环境 | 子进程环境不含哨兵变量 |
 | 6 | 不继承宿主配置 | 在宿主配置放置测试指令和工具，检查 CLI 实际加载的配置及可用工具 | 测试指令和工具未被加载 |
 
-**Phase 0 实测（2026-11-30，详见 `review/report/phase0-report.md`）**：必测项 20/20 PASS。确定性隔离探针以正式启动配置（外层 `sandbox-exec` + 系统 PATH + 托管 CODEX_HOME）在两个适配器上验证：写入拒绝、宿主路径读取拒绝、PATH 净化、环境白名单与宿主配置不可读均 PASS。Claude 适配器经 cc-switch 路由到 `deepseek-flash`（本地代理 `127.0.0.1:15721`）：适配器仅从 `~/.claude/settings.json` 的 `env` 白名单注入 `ANTHROPIC_*` 变量，令牌不落盘；CLI 元数据报告模型别名 `claude-sonnet-5`，实际路由模型以提供商配置为准，两者均记入审计元数据。Codex 0.171.0-alpha.13.2 的结构化输出与模型身份（banner，`gpt-6.2-sol`）通过；仅靠 `--ignore-user-config` 的 flags-only 配置不可靠（P6a 为信息性探针）。外层包装会使 codex 内部命令沙箱无法应用，审查会话不能执行命令，符合纯审查定位。Codex 测试凭据由 `WEFT_TEST_CODEX_AUTH_FILE` 显式提供，仅复制到工程外私有临时目录并在运行后清理。
+**Phase 0 实测（2026-11-30，详见 `tools/probes/report/phase0-report.md`）**：必测项 20/20 PASS。确定性隔离探针以正式启动配置（外层 `sandbox-exec` + 系统 PATH + 托管 CODEX_HOME）在两个适配器上验证：写入拒绝、宿主路径读取拒绝、PATH 净化、环境白名单与宿主配置不可读均 PASS。Claude 适配器经 cc-switch 路由到 `deepseek-flash`（本地代理 `127.0.0.1:15721`）：适配器仅从 `~/.claude/settings.json` 的 `env` 白名单注入 `ANTHROPIC_*` 变量，令牌不落盘；CLI 元数据报告模型别名 `claude-sonnet-5`，实际路由模型以提供商配置为准，两者均记入审计元数据。Codex 0.171.0-alpha.13.2 的结构化输出与模型身份（banner，`gpt-6.2-sol`）通过；仅靠 `--ignore-user-config` 的 flags-only 配置不可靠（P6a 为信息性探针）。外层包装会使 codex 内部命令沙箱无法应用，审查会话不能执行命令，符合纯审查定位。Codex 测试凭据由 `WEFT_TEST_CODEX_AUTH_FILE` 显式提供，仅复制到工程外私有临时目录并在运行后清理。
 
 未达到隔离验收的适配器仅用于无敏感信息的样例，补足隔离后再接入真实项目。
 

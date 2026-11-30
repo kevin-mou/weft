@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { groupAlive, processStartTime } from "../adapters/spawn.js";
-import { Queue, workerLock } from "./store.js";
-import { review } from "./review.js";
+import { Queue, workerLock } from "./queue.js";
+import { review } from "../review/runner.js";
 
 export async function worker(workspace: string, state: string, timeoutMs: number) {
   const lock = workerLock(state);

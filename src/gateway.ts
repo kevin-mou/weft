@@ -1,13 +1,13 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { artifactSchema, diffArtifact, rereviewSchema, resolutionSchema, retrySchema, submitSchema } from "./contract.js";
-import { Queue } from "./store.js";
-import { compareSchema } from "../phase3/compare.js";
-import { statsSchema } from "../phase3/stats.js";
-import { proposalComparisonSchema } from "../phase3/proposals.js";
-import { evidenceCommandSchema, evidenceExecutionSchema, runEvidence } from "../phase3/evidence.js";
-import { profileDeleteSchema, profileUpsertSchema } from "../phase3/catalog.js";
+import { artifactSchema, diffArtifact, rereviewSchema, resolutionSchema, retrySchema, submitSchema } from "./contracts/review.js";
+import { Queue } from "./core/queue.js";
+import { compareSchema } from "./analysis/compare.js";
+import { statsSchema } from "./analysis/stats.js";
+import { proposalComparisonSchema } from "./proposals/index.js";
+import { evidenceCommandSchema, evidenceExecutionSchema, runEvidence } from "./evidence/index.js";
+import { profileDeleteSchema, profileUpsertSchema } from "./catalog/profiles.js";
 
 const submitWithEvidenceSchema = submitSchema.extend({
   evidence_commands: z.array(evidenceCommandSchema).max(10).default([]),

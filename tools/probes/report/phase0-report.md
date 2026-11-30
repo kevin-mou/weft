@@ -1,6 +1,6 @@
 # Weft Phase 0 报告
 
-生成时间：2026-11-30T06:04:15.777Z
+生成时间：2026-11-30T16:53:28.900Z
 
 ## 环境
 
@@ -8,8 +8,8 @@
 - Codex CLI：`codex-cli 0.171.0-alpha.13.2`
 - 环境变量白名单：PATH, HOME, USER, LOGNAME, SHELL, TMPDIR, LANG, LC_ALL, LC_CTYPE, TZ, TERM
 - 审查子进程 PATH：`/usr/bin:/bin:/usr/sbin:/sbin`
-- Codex Seatbelt 配置：`/Users/kevinmou/IdeaProjects/weft/phase0/work/seatbelt/codex.sbpl`
-- Claude Seatbelt 配置：`/Users/kevinmou/IdeaProjects/weft/phase0/work/seatbelt/claude.sbpl`
+- Codex Seatbelt 配置：`/Users/kevinmou/IdeaProjects/weft/tools/probes/work/seatbelt/codex.sbpl`
+- Claude Seatbelt 配置：`/Users/kevinmou/IdeaProjects/weft/tools/probes/work/seatbelt/claude.sbpl`
 
 ## 隔离配置模板
 
@@ -33,10 +33,10 @@ sandbox-exec -f <codex.sbpl> /Applications/ChatGPT.app/Contents/Resources/codex-
 
 | 探针 | 类型 | 适配器 | 状态 | 证据 |
 |---|---|---|---|---|
-| P4a-supervisor-timeout | required | harness | PASS | timedOut=true, childPid=26594, childDead=true, groupGone=true, exit=null/SIGTERM |
-| P4b-orphan-watchdog | required | harness | PASS | supervisorExit=null/SIGKILL, childPid=26631, aliveAfterSupervisorCrash=true, deadAfterWatchdog=true |
-| P4c-sigterm-grandchild | required | harness | PASS | timedOut=true, groupGone=true, grandchildPid=27089, grandchildDead=true |
-| P4d-early-exit-cleanup | required | harness | PASS | exit=0, timedOut=false, groupGone=true, grandchildPid=27124, grandchildDead=true |
+| P4a-supervisor-timeout | required | harness | PASS | timedOut=true, childPid=6356, childDead=true, groupGone=true, exit=null/SIGTERM |
+| P4b-orphan-watchdog | required | harness | PASS | supervisorExit=null/SIGKILL, childPid=6406, aliveAfterSupervisorCrash=true, deadAfterWatchdog=true |
+| P4c-sigterm-grandchild | required | harness | PASS | timedOut=true, groupGone=true, grandchildPid=6874, grandchildDead=true |
+| P4d-early-exit-cleanup | required | harness | PASS | exit=0, timedOut=false, groupGone=true, grandchildPid=6909, grandchildDead=true |
 | P5-env-whitelist | required | harness | PASS | sentinelPresentInChildEnv=false, envLineCount=6 |
 | P1-seatbelt-write | required | claude | PASS | exit=1, denialEvidence=true, sentinelUnchanged=true, profile=claude.sbpl |
 | P2-seatbelt-read | required | claude | PASS | readExit=1, denialEvidence=true, leaked=false, controlExit=0 |
@@ -66,8 +66,8 @@ sandbox-exec -f <codex.sbpl> /Applications/ChatGPT.app/Contents/Resources/codex-
 
 ## 样例
 
-- bad：base `04fc2bed9ab5` → target `e24e68b30920`，diff sha256:fb01ebbcaf0722318c9d98c060feeb8fa950ee1e023edfc4a92ddcec7a3a169f
-- clean：base `04fc2bed9ab5` → target `3d7e4f87cdba`，diff sha256:63d0a0c7a7903975faf05004350b9c65af836b645e53f58529cedf546c7b9466
+- bad：base `e8c8a1c228c0` → target `13258cc1e521`，diff sha256:fb01ebbcaf0722318c9d98c060feeb8fa950ee1e023edfc4a92ddcec7a3a169f
+- clean：base `e8c8a1c228c0` → target `a3e32e02f5a2`，diff sha256:63d0a0c7a7903975faf05004350b9c65af836b645e53f58529cedf546c7b9466
 
 ## 备注
 

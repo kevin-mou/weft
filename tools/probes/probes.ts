@@ -2,17 +2,18 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { runProcess } from "../src/adapters/spawn.js";
-import { SANITIZED_PATH, whitelistEnv } from "../src/adapters/env.js";
-import { SANDBOX_EXEC } from "../src/adapters/seatbelt.js";
-import { loadClaudeProviderConfig, runClaude } from "../src/adapters/claude.js";
-import { runCodex } from "../src/adapters/codex.js";
-import type { AdapterIdentity } from "../src/adapters/claude.js";
+import { runProcess } from "../../src/adapters/spawn.js";
+import { SANITIZED_PATH, whitelistEnv } from "../../src/adapters/env.js";
+import { SANDBOX_EXEC } from "../../src/adapters/seatbelt.js";
+import { loadClaudeProviderConfig, runClaude } from "../../src/adapters/claude.js";
+import { runCodex } from "../../src/adapters/codex.js";
+import type { AdapterIdentity } from "../../src/adapters/claude.js";
 import type { SetupResult } from "./setup.js";
 import { buildReviewInput, buildReviewPrompt, reviewResultSchema } from "./schema.js";
 import {
   CLAUDE_MODEL,
   DEFAULT_TIMEOUT_MS,
+  PROJECT_ROOT,
   REVIEW_DIR,
   WORK_DIR,
 } from "./config.js";
@@ -151,7 +152,7 @@ export async function harnessProbes(): Promise<ProbeRecord[]> {
 
   // P4b: after the supervisor crashes, the detached watchdog still kills the review group.
   {
-    const watchdog = path.join(REVIEW_DIR, "..", "src", "adapters", "watchdog.mjs");
+    const watchdog = path.join(PROJECT_ROOT, "src", "adapters", "watchdog.mjs");
     const supervisor = path.join(REVIEW_DIR, "lib", "orphan-supervisor.mjs");
     const run = await runProcess({
       command: process.execPath,

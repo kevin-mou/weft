@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { z } from "zod";
-import { criteriaProfile, type CriteriaProfile, type Criterion } from "../phase2/catalog.js";
+import { criteriaProfile, type CriteriaProfile, type Criterion } from "../catalog/builtin.js";
 
 export const reviewerSchema = z.enum(["claude", "codex"]);
 export type Reviewer = z.infer<typeof reviewerSchema>;

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { reviewerSchema, revisionSchema, type Reviewer } from "../phase1/contract.js";
-import { Queue } from "../phase1/store.js";
+import { reviewerSchema, revisionSchema, type Reviewer } from "../contracts/review.js";
+import { Queue } from "../core/queue.js";
 
 export type CheckMode = "cross_review" | "parallel_review";
 

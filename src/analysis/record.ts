@@ -1,6 +1,6 @@
-import type { Evidence } from "../phase1/contract.js";
-import type { AggregatedFinding, FactualConflict, PriorFindingSummary } from "../phase2/aggregate.js";
-import type { PriorResolutionSummary } from "../phase2/policy.js";
+import type { Evidence } from "../contracts/review.js";
+import type { AggregatedFinding, FactualConflict, PriorFindingSummary } from "../review/aggregate.js";
+import type { PriorResolutionSummary } from "../review/policy.js";
 
 export interface ReviewAttemptView {
   started_at?: string;

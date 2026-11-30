@@ -2,6 +2,18 @@
 
 Weft 通过 MCP 提交已提交的 Git diff，由独立 Worker 调用 Claude Code 或 Codex 完成结构化审查。每个 workspace 同时运行一个 Worker。当前审查隔离使用 macOS Seatbelt，要求 Node.js 24、Git 和已配置认证的审查 CLI。
 
+## 目录结构
+
+- `src/adapters/`：Claude/Codex 子进程、隔离、环境与看守。
+- `src/contracts/`：ReviewInput、结果和 MCP 输入契约。
+- `src/core/`：SQLite 队列、迁移、Worker 与恢复。
+- `src/review/`：审查执行、finding 聚合与门禁策略。
+- `src/catalog/`：内置与运行时 Criteria profile。
+- `src/analysis/`：版本对比、质量统计与审查记录视图。
+- `src/proposals/`、`src/evidence/`、`src/ci/`：提案比较、证据执行与 CI 检查。
+- `src/gateway.ts`、`src/cli.ts`：MCP 与命令行入口。
+- `test/`：默认与 live 集成测试；`benchmark/`：双模型基准；`tools/probes/`：Phase 0 隔离探针。
+
 ## 启动
 
 ```sh
@@ -84,4 +96,4 @@ npm test
 
 已配置两个 CLI 的测试认证时，可通过 `WEFT_LIVE_REVIEW=1 npm test` 执行双向 MCP 集成测试；完整基准对比也会作为 live 测试运行。测试只把生成的样例 diff 送审。
 
-适配器隔离探针和双模型对照的运行方式见[审查复验](review/README.md)。
+适配器隔离探针和双模型对照的运行方式见[审查复验](tools/README.md)。

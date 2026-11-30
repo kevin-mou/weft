@@ -1,8 +1,8 @@
-import { runProcess } from "../src/adapters/spawn.js";
-import { ENV_WHITELIST, SANITIZED_PATH, whitelistEnv } from "../src/adapters/env.js";
-import { resolveCommand } from "../src/adapters/exec.js";
-import { buildClaudeArgs } from "../src/adapters/claude.js";
-import { buildCodexArgs } from "../src/adapters/codex.js";
+import { runProcess } from "../../src/adapters/spawn.js";
+import { ENV_WHITELIST, SANITIZED_PATH, whitelistEnv } from "../../src/adapters/env.js";
+import { resolveCommand } from "../../src/adapters/exec.js";
+import { buildClaudeArgs } from "../../src/adapters/claude.js";
+import { buildCodexArgs } from "../../src/adapters/codex.js";
 import { setupAll } from "./setup.js";
 import {
   claudeProbes,

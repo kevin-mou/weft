@@ -1,4 +1,4 @@
-import type { PreviousFinding } from "../phase1/contract.js";
+import type { PreviousFinding } from "../contracts/review.js";
 
 export type Severity = "critical" | "major" | "minor";
 

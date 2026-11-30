@@ -1,4 +1,4 @@
-import type { Evidence } from "../phase1/contract.js";
+import type { Evidence } from "../contracts/review.js";
 import type { Aggregation, Severity } from "./aggregate.js";
 
 export type DecisionValue =

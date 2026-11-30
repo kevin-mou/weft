@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { artifactSchema, diffArtifact, type Evidence } from "../phase1/contract.js";
+import { artifactSchema, diffArtifact, type Evidence } from "../contracts/review.js";
 import { resolveCommand } from "../adapters/exec.js";
 import { whitelistEnv } from "../adapters/env.js";
 import { runProcess } from "../adapters/spawn.js";

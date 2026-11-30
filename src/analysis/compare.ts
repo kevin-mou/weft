@@ -1,6 +1,6 @@
 import { z } from "zod";
-import type { AggregatedFinding, FindingRef, PriorFindingSummary, Severity } from "../phase2/aggregate.js";
-import type { PriorResolutionSummary } from "../phase2/policy.js";
+import type { AggregatedFinding, FindingRef, PriorFindingSummary, Severity } from "../review/aggregate.js";
+import type { PriorResolutionSummary } from "../review/policy.js";
 import type { ReviewRecord } from "./record.js";
 
 export const compareSchema = z.strictObject({

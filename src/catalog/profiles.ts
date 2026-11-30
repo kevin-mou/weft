@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Criterion } from "../phase2/catalog.js";
+import type { Criterion } from "../catalog/builtin.js";
 
 export const profileUpsertSchema = z.strictObject({
   profile_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9._-]+$/),

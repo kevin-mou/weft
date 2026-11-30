@@ -8,8 +8,8 @@ import { DEFAULT_CODEX_BIN, runCodex } from "../adapters/codex.js";
 import { resolveCommand } from "../adapters/exec.js";
 import { renderSeatbeltProfile } from "../adapters/seatbelt.js";
 import { whitelistEnv } from "../adapters/env.js";
-import { normalizeResult, rereviewResultSchema, resultSchema, type Reviewer, type ReviewInput } from "./contract.js";
-import { normalizeProposalResult, proposalResultSchema } from "../phase3/proposals.js";
+import { normalizeResult, rereviewResultSchema, resultSchema, type Reviewer, type ReviewInput } from "../contracts/review.js";
+import { normalizeProposalResult, proposalResultSchema } from "../proposals/index.js";
 
 // The model sees only the frozen input. The CLI gets a separate home per run.
 const normalSchema = z.toJSONSchema(resultSchema, { target: "draft-07" });
