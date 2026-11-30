@@ -129,6 +129,10 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
   expect(profile.structuredContent).toMatchObject({
     id: "docs_review", version: "docs-v1", source: "database",
   });
+  const listed = await client.callTool({ name: "weft.list_profiles", arguments: {} });
+  expect((listed.structuredContent as { profiles: unknown[] }).profiles).toHaveLength(3);
+  const deleted = await client.callTool({ name: "weft.delete_profile", arguments: { profile_id: "docs_review" } });
+  expect(deleted.structuredContent).toMatchObject({ profile_id: "docs_review", deleted: true });
   const evidence = await client.callTool({ name: "weft.run_evidence", arguments: {
     artifact: request.artifact, command: ["/bin/echo", "mcp"], timeout_ms: 5000,
   } });
@@ -1029,6 +1033,10 @@ test("custom criteria profiles are versioned and used by reviews", () => {
     const job = queue.claim("custom")!;
     expect(job.input.criteria.map(({ id }) => id)).toEqual(["DOC.CLARITY", "DOC.EXAMPLES"]);
     expect(job.input.criteria_version).toBe("docs-v1");
+    expect(() => queue.deleteProfile({ profile_id: "code_review" })).toThrow(/Built-in/);
+    expect(queue.deleteProfile({ profile_id: "docs_review" }).deleted).toBe(true);
+    expect(queue.listProfiles().find(({ id }) => id === "docs_review")).toBeUndefined();
+    expect(queue.deleteProfile({ profile_id: "missing" }).deleted).toBe(false);
   } finally {
     queue.close();
   }
@@ -1037,6 +1045,7 @@ test("custom criteria profiles are versioned and used by reviews", () => {
 test("evidence execution is opt-in and records command results", async () => {
   const { workspace, request } = fixture();
   const previous = process.env.WEFT_ALLOW_EVIDENCE_EXEC;
+  const previousSandbox = process.env.WEFT_EVIDENCE_SANDBOX;
   try {
     delete process.env.WEFT_ALLOW_EVIDENCE_EXEC;
     await expect(runEvidence(workspace, {
@@ -1060,11 +1069,97 @@ test("evidence execution is opt-in and records command results", async () => {
     await expect(runEvidence(workspace, {
       artifact: request.artifact, command: ["/bin/echo", "escape"], cwd: "..", timeout_ms: 5000,
     })).rejects.toThrow(/workspace/);
+
+    if (process.platform === "darwin") {
+      process.env.WEFT_EVIDENCE_SANDBOX = "1";
+      const sandboxed = await runEvidence(workspace, {
+        artifact: request.artifact, command: ["/bin/echo", "sandboxed"], timeout_ms: 5000,
+      });
+      expect(sandboxed.status).toBe("pass");
+      const denied = await runEvidence(workspace, {
+        artifact: request.artifact, command: ["/bin/ls", os.userInfo().homedir], timeout_ms: 5000,
+      });
+      expect(denied.status).toBe("fail");
+      expect(denied.details).toMatch(/exit=1|not permitted|denied/i);
+    }
   } finally {
     if (previous === undefined) delete process.env.WEFT_ALLOW_EVIDENCE_EXEC;
     else process.env.WEFT_ALLOW_EVIDENCE_EXEC = previous;
+    if (previousSandbox === undefined) delete process.env.WEFT_EVIDENCE_SANDBOX;
+    else process.env.WEFT_EVIDENCE_SANDBOX = previousSandbox;
   }
 }, 15_000);
+
+test("semantic matching corpus separates paraphrases from factual conflicts", () => {
+  const finding = (title: string, issue: string, line: number, category = "correctness") => ({
+    finding_id: `${title}:${line}`,
+    category,
+    rule_id: category,
+    severity: "major" as const,
+    location: { artifact_id: "snap", path: "example.txt", start_line: line, end_line: line },
+    title,
+    issue,
+    evidence: [{ type: "source_reference" as const, reference: `example.txt:${line}` }],
+    confidence: "high" as const,
+    suggestion: "",
+    verification_status: "unverified",
+  });
+  const result = (findings: ReturnType<typeof finding>[]) => ({
+    verdict: "fail" as const,
+    coverage: {
+      checked_criteria: ["correctness", "regression"],
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    },
+    findings,
+  });
+  const pair = (left: ReturnType<typeof finding>, right: ReturnType<typeof finding>) => aggregate([
+    { job_id: "a", reviewer: "claude", status: "succeeded", result: result([left]) },
+    { job_id: "b", reviewer: "codex", status: "succeeded", result: result([right]) },
+  ]);
+
+  const paraphrases = [
+    pair(
+      finding("missing input validation", "external input is not validated", 1),
+      finding("unvalidated external input", "input validation missing", 10),
+    ),
+    pair(
+      finding("权限校验缺失", "外部输入缺少校验", 1),
+      finding("权限校验缺失", "外部输入未校验", 10),
+    ),
+  ];
+  for (const match of paraphrases) {
+    expect(match.findings).toHaveLength(1);
+    expect(match.findings[0]).toMatchObject({ type: "CONSENSUS", match: "semantic" });
+    expect(match.factual_conflicts).toEqual([]);
+  }
+
+  const conflicts = [
+    pair(
+      finding("missing input validation", "external input is not validated", 1),
+      finding("race condition in cache", "concurrent writes corrupt the cache", 1),
+    ),
+    pair(
+      finding("权限校验缺失", "外部输入缺少校验", 1),
+      finding("缓存并发写入", "并发更新破坏缓存", 1),
+    ),
+  ];
+  for (const conflict of conflicts) {
+    expect(conflict.findings).toHaveLength(2);
+    expect(conflict.factual_conflicts).toHaveLength(1);
+    expect(decide(conflict)).toMatchObject({
+      decision: "require_review", reason_codes: ["FACTUAL_CONFLICT"],
+    });
+  }
+
+  const differentCategory = pair(
+    finding("missing input validation", "external input is not validated", 1, "correctness"),
+    finding("cache race", "concurrent writes corrupt the cache", 1, "regression"),
+  );
+  expect(differentCategory.findings).toHaveLength(2);
+  expect(differentCategory.factual_conflicts).toEqual([]);
+});
 
 test("evidence and profiles are validated and influence the advisory decision", () => {
   const { workspace, state, request } = fixture();
@@ -1678,6 +1773,7 @@ test("legacy job attempts migrate into the attempts table", async () => {
   db.prepare("UPDATE jobs SET attempts = ?, attempt_id = ? WHERE review_id = ?")
     .run(JSON.stringify([legacyAttempt]), legacyAttempt.id, submitted.review_id);
   db.exec("DROP TABLE attempts");
+  db.exec("DELETE FROM schema_migrations");
   db.close();
 
   const queue = new Queue(state, workspace);

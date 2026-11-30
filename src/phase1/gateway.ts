@@ -7,7 +7,7 @@ import { compareSchema } from "../phase3/compare.js";
 import { statsSchema } from "../phase3/stats.js";
 import { proposalComparisonSchema } from "../phase3/proposals.js";
 import { evidenceCommandSchema, evidenceExecutionSchema, runEvidence } from "../phase3/evidence.js";
-import { profileUpsertSchema } from "../phase3/catalog.js";
+import { profileDeleteSchema, profileUpsertSchema } from "../phase3/catalog.js";
 
 const submitWithEvidenceSchema = submitSchema.extend({
   evidence_commands: z.array(evidenceCommandSchema).max(10).default([]),
@@ -68,7 +68,7 @@ export async function gateway(workspace: string, state: string) {
     review_modes: ["cross_review", "parallel_review"],
     analysis_tools: ["weft.compare", "weft.stats"],
     evidence_tools: ["weft.run_evidence"],
-    profile_tools: ["weft.upsert_profile"],
+    profile_tools: ["weft.list_profiles", "weft.upsert_profile", "weft.delete_profile"],
     schema_version: queue.schemaVersion(),
     profiles: queue.listProfiles().map(({ id, version, criteria, source }) => ({
       id,
@@ -102,6 +102,14 @@ export async function gateway(workspace: string, state: string) {
     description: "Create or update a database-backed Criteria Catalog profile.",
     inputSchema: profileUpsertSchema,
   }, (data) => reply(queue.upsertProfile(data)));
+  server.registerTool("weft.list_profiles", {
+    description: "List built-in and database-backed Criteria Catalog profiles.",
+    inputSchema: z.strictObject({}),
+  }, () => reply({ profiles: queue.listProfiles() }));
+  server.registerTool("weft.delete_profile", {
+    description: "Delete a database-backed Criteria Catalog profile.",
+    inputSchema: profileDeleteSchema,
+  }, (data) => reply(queue.deleteProfile(data)));
   server.server.onclose = () => queue.close();
   await server.connect(transport);
   process.stdin.once("end", () => { void server.close(); });

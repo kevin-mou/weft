@@ -197,7 +197,9 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 | `weft.compare` | 比较两个已完成审查的 finding 与决策差异 |
 | `weft.stats` | 汇总审查质量、finding、证据与延迟指标 |
 | `weft.run_evidence` | 显式运行本地证据命令并返回 evidence（需 opt-in） |
+| `weft.list_profiles` | 列出内置与数据库 Criteria profile |
 | `weft.upsert_profile` | 创建或更新数据库中的 Criteria profile |
+| `weft.delete_profile` | 删除数据库中的自定义 Criteria profile |
 
 当前接受 `action=review`、`review_mode=cross_review|parallel_review`、`artifact.type=git_diff`。`generator` 必填；`cross_review` 要求一个与生成方不同的审查者，`parallel_review` 要求两个不同审查者（生成方可参与，Job 标注 `same_tool` / `heterogeneous`）。调用方先将待审修改提交到 Git，再以 base 和 target 的完整 commit SHA 送审。Gateway 验证两者均为指定 workspace 中可解析的 commit，并生成及冻结这两个 commit 之间的 diff。未提交的修改不在首版送审范围内。`weft.digest` 可在提交前取得 `content_digest`；`weft.submit` 的 evidence 必须引用该摘要。workspace 由 Gateway 启动配置指定。
 
@@ -205,9 +207,9 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 
 `weft.compare` 接收两个已完成审查的 `review_id`，输出 finding 级版本差异与决策变化；`weft.stats` 汇总当前 workspace 的质量指标，支持 `since` 与 `review_profile` 过滤。两者只读取已保存的 decision、result 与 Attempt，不新增持久化表。
 
-`weft.run_evidence` 仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行本地命令，捕获退出状态与有限输出，返回带冻结 diff 摘要的 evidence；调用方可将结果传给 `weft.submit`，也可使用 `weft.submit` 的 `evidence_commands` 在冻结前自动执行。它不替代隔离审查。
+`weft.run_evidence` 仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行本地命令，捕获退出状态与有限输出，返回带冻结 diff 摘要的 evidence；调用方可将结果传给 `weft.submit`，也可使用 `weft.submit` 的 `evidence_commands` 在冻结前自动执行。设置 `WEFT_EVIDENCE_SANDBOX=1` 时在 macOS 上使用 Seatbelt：拒绝读取/写入宿主 home（workspace 与私有临时目录除外）并拒绝网络；默认关闭，需要网络的测试应保持关闭。它不替代隔离审查。
 
-`weft.upsert_profile` 管理数据库中的自定义 Criteria profile；内置 profile 不可覆盖。`weft.get_capabilities` 返回内置与自定义 profile、source 与 `schema_version`。
+`weft.upsert_profile` 管理数据库中的自定义 Criteria profile，`weft.list_profiles` 列出完整内容，`weft.delete_profile` 删除自定义 profile；内置 profile 不可覆盖或删除。`weft.get_capabilities` 返回内置与自定义 profile、source 与 `schema_version`。
 
 `weft.compare_proposals` 接受共同 `base_revision`、2–4 个提案（`proposal_id`、`label`、`target_revision`）、共享 requirements / constraints、`members`、`review_profile` 与幂等键。每个提案冻结为独立 Git diff；评估者独立给每条 criterion 打 1–5 分并返回完整排名，结果不复用 finding 聚合。首版不接受提案比较证据。
 
@@ -372,7 +374,7 @@ Phase 2 聚合匹配键：`artifact_id + rule_id/category + location_overlap`；
 - 匹配结果标记为**候选共识**，不强行合并。
 - 严重级别作为**分歧属性**，不作匹配主键。
 - `rule_id` 为 null 时降级为 `category + location_overlap`，结果标注置信等级。
-- 语义匹配使用标题与问题描述的 token 相似度（英文词与中文二元组），阈值 0.55；只在路径/类别或 rule 相容时生效，匹配结果标记 `match: "semantic"`。这是启发式候选匹配，不表示语义等价。
+- 语义匹配使用标题与问题描述的 token 相似度（英文词做轻量词干/别名归一化，中文按字符），阈值 0.4；只在路径/类别或 rule 相容时生效，匹配结果标记 `match: "semantic"`。这是启发式候选匹配，不表示语义等价；语料测试覆盖英文/中文改写与事实冲突对照。
 - 同一位置、同一 rule/类别但文本相似度低于 0.2 的双方 finding 不合并，进入 `factual_conflicts`，交给人工判断，避免把不同事实误合并。
 
 ### 8.2 分歧分类
@@ -485,19 +487,19 @@ Worker 设置执行超时，并在超时或取消时以进程组为单位终止�
 
 Phase 2 已接收外部 CI 或调用方提交的证据，记录类型、状态（pass / fail / error / skipped）、工具版本、产物指纹与执行时间。`artifact_digest` 必须等于冻结 diff 的 `content_digest`（可用 `weft.digest` 获取），否则拒绝提交；证据随冻结输入保存。`fail` / `error` 证据进入门禁（`EVIDENCE_FAILED` / `EVIDENCE_ERROR`）。
 
-`weft.run_evidence` 提供受控的本地执行入口：仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行命令，使用净化环境与超时/进程组清理，返回 evidence 记录。`weft.submit` 的 `evidence_commands` 在首次冻结前自动执行同一 runner，并把结果并入 evidence；同一幂等键重放不会重复执行。它不会绕过人工决定是否提交，命令输出写入 evidence `details` 前截断到 4000 字符。该入口不提供文件系统沙箱，只应运行可信命令；审查适配器仍保持不能执行命令的隔离定位。
+`weft.run_evidence` 提供受控的本地执行入口：仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行命令，使用净化环境与超时/进程组清理，返回 evidence 记录。设置 `WEFT_EVIDENCE_SANDBOX=1` 时在 macOS 上使用 Seatbelt 拒绝宿主 home 读写（workspace 与私有临时目录除外）及网络；默认关闭以兼容需要网络的检查。`weft.submit` 的 `evidence_commands` 在首次冻结前自动执行同一 runner，并把结果并入 evidence；同一幂等键重放不会重复执行。它不会绕过人工决定是否提交，命令输出写入 evidence `details` 前截断到 4000 字符。该入口的沙箱默认关闭；未启用时只应运行可信命令，启用 `WEFT_EVIDENCE_SANDBOX=1` 后按上述 Seatbelt 规则限制；审查适配器仍保持不能执行命令的隔离定位。
 
 ---
 
 ## 12. 审查规则
 
-Phase 2 提供内置 Criteria Catalog：`review_profile` 默认可选 `code_review` 或 `security_review`，未知 profile 拒绝；提交时把实际规则文本、`criteria_version` 与内容指纹 `criteria_digest` 冻结进 ReviewInput，重启和重试均使用同一份输入。`weft.upsert_profile` 可写入数据库自定义 profile，内置 profile 不可覆盖；`weft.get_capabilities` 返回内置与自定义 profile、来源和 `schema_version`。数据库通过 `schema_migrations` 记录当前 schema 版本；独立 GUI 暂不提供，管理入口为 MCP 工具。
+Phase 2 提供内置 Criteria Catalog：`review_profile` 默认可选 `code_review` 或 `security_review`，未知 profile 拒绝；提交时把实际规则文本、`criteria_version` 与内容指纹 `criteria_digest` 冻结进 ReviewInput，重启和重试均使用同一份输入。`weft.upsert_profile` 可写入数据库自定义 profile，`weft.list_profiles` 列出完整内容，`weft.delete_profile` 删除自定义 profile；内置 profile 不可覆盖或删除。`weft.get_capabilities` 返回内置与自定义 profile、来源和 `schema_version`。数据库通过 `schema_migrations` 记录当前 schema 版本；独立 GUI 暂不提供，管理入口为 MCP 工具。
 
 ---
 
 ## 13. 数据模型
 
-使用 SQLite 保存冻结输入、Session 与 Job 两层。`reviews` 保存 review ID、幂等键及规范化请求、冻结输入 JSON（含 profile、证据与定向复审上下文）、Session 状态（`queued` / `running` / Job 终态；混合终态为 `incomplete`）、聚合与 advisory 决策 JSON、`parent_review_id`、时间戳；`jobs` 保存 job ID、review ID、审查者、Job 状态、当前 Attempt ID、结果 JSON、失败原因与时间戳；`attempts` 独立保存每次执行的 worker、起止时间、进程组/启动时间、状态与原因，启动时从旧 `jobs.attempts` JSON 迁移；`resolutions` 保存人工裁决、备注、已验证 finding 引用与时间；`profiles` 保存数据库 Criteria profile；`schema_migrations` 记录 schema 版本。finding 随 Job 结果保存；定向复审的逐条旧发现判断保存在 Job 结果的 `prior_assessments`，跨审查者汇总保存在聚合的 `prior_findings`；`reviewer_identity` 记录审查工具、提供商、模型与路由元数据。提交时冻结输入；Job 完成、取消、超时与恢复按第 4 节的事务约束更新；所有 Job 进入终态后生成聚合与决策。`weft.compare` 与 `weft.stats` 从已存 decision、result 和 Attempt 派生，不新增持久化表。旧版单表数据库在 Gateway/Worker 启动时迁移为 Session/Job 两表；缺少 `parent_review_id` 的旧库在原表上补列。旧 `jobs.attempts` JSON 仅保留用于迁移兼容，运行时以 `attempts` 表为准。
+使用 SQLite 保存冻结输入、Session 与 Job 两层。`reviews` 保存 review ID、幂等键及规范化请求、冻结输入 JSON（含 profile、证据与定向复审上下文）、Session 状态（`queued` / `running` / Job 终态；混合终态为 `incomplete`）、聚合与 advisory 决策 JSON、`parent_review_id`、时间戳；`jobs` 保存 job ID、review ID、审查者、Job 状态、当前 Attempt ID、结果 JSON、失败原因与时间戳；`attempts` 独立保存每次执行的 worker、起止时间、进程组/启动时间、状态与原因，启动时从旧 `jobs.attempts` JSON 迁移；`resolutions` 保存人工裁决、备注、已验证 finding 引用与时间；`profiles` 保存数据库 Criteria profile；`schema_migrations` 记录 schema 版本。finding 随 Job 结果保存；定向复审的逐条旧发现判断保存在 Job 结果的 `prior_assessments`，跨审查者汇总保存在聚合的 `prior_findings`；`reviewer_identity` 记录审查工具、提供商、模型与路由元数据。提交时冻结输入；Job 完成、取消、超时与恢复按第 4 节的事务约束更新；所有 Job 进入终态后生成聚合与决策。`weft.compare` 与 `weft.stats` 从已存 decision、result 和 Attempt 派生，不新增持久化表。旧版单表数据库在 Gateway/Worker 启动时迁移为 Session/Job 两表；缺少 `parent_review_id` 的旧库在原表上补列。`schema_migrations` 当前记录版本 3；仅在版本低于 3 时把旧 `jobs.attempts` JSON 迁移到 `attempts` 表，JSON 保留为迁移备份，运行时以 `attempts` 表为准。
 
 ---
 
@@ -548,7 +550,7 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 默认可选 `code_revi
 
 两个已知缺陷都被基线发现，第二个审查者新增的独立有效发现为 0。两个不同的合成案例都复现了严重程度分歧，但还没有实际审查表明这种差异会改变处理决定。先保留独立结果作人工比较。出现影响实际处理决定的案例后，再确定并行审查与聚合的交付范围。
 
-**基准扩充（2026-11-30）**。在原有 3 个案例外新增 `negative-number-validation`（目标引入负数/小数校验回归）、`clean-array-transform`（目标合规且不修改输入）和 `username-normalization`（目标合规的等价实现），共 6 个案例，覆盖缺陷、干净变更与等价实现。脚本仍先运行本地断言验证基线和目标预期，再调用适配器；复跑方式不变。
+**基准扩充（2026-11-30）**。在原有 3 个案例外新增 `negative-number-validation`（目标引入负数/小数校验回归）、`clean-array-transform`（目标合规且不修改输入）、`username-normalization`（目标合规的等价实现）、`safe-division`（目标丢失零分母保护）和 `prefix-check`（目标合规的前缀判断），共 8 个案例，覆盖缺陷、干净变更与等价实现。脚本仍先运行本地断言验证基线和目标预期，再调用适配器；复跑方式不变。
 
 **实际变更对照（2026-11-30）**。取 Phase 0 基线到 v0.1 工作树的两个实际适配器 diff。每份 diff 在临时仓库冻结，两边收到同一份只含该 diff 和相关契约的输入。以 Codex 为基线，按能否触发修复人工核对。
 
@@ -563,16 +565,16 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 默认可选 `code_revi
 
 - `parallel_review`：两个不同审查者共享同一冻结输入；生成方可作为其中一个审查者，Job 以 `same_tool` / `heterogeneous` 标注关系。
 - Session/Job 两层存储与旧库自动迁移；Session 状态在 Job 全部终态后汇总，混合终态为 `incomplete`。
-- 保守候选匹配：优先 `rule_id + artifact + location overlap`，`rule_id` 缺失时降级为 `category + location overlap`；位置不重叠时使用标题/问题的 token 相似度（阈值 0.55）做 `semantic` 候选匹配。输出 `CONSENSUS` / `UNILATERAL` / `SEVERITY_CONFLICT`，并计算 verdict 冲突、coverage gap 与无效 Job。
+- 保守候选匹配：优先 `rule_id + artifact + location overlap`，`rule_id` 缺失时降级为 `category + location overlap`；位置不重叠时使用标题/问题的 token 相似度（阈值 0.4，含轻量词干/别名与中文字符）做 `semantic` 候选匹配。输出 `CONSENSUS` / `UNILATERAL` / `SEVERITY_CONFLICT`，并计算 verdict 冲突、coverage gap 与无效 Job。
 - 事实冲突：同一位置/规则下文本相似度低于 0.2 的双方 finding 不合并，进入 `factual_conflicts`，门禁提升为 `require_review`；该分类是启发式候选，需人工复核。
 - Session/Job 两层存储与独立 `attempts` 表：启动时从旧 `jobs.attempts` JSON 迁移；恢复使用表中的进程组与启动时间，运行时不再依赖 JSON 历史。
 - 建议性门禁：已验证 critical → `block`（建议），未验证 critical 或 verdict 冲突 → `require_review`，未验证 major → `warn`，minor → `pass_with_notes`，必要审查失败/超时/无效或结论 inconclusive → `incomplete`；`enforcement_mode` 固定 `advisory`，Decision 中携带聚合结果。
-- 证据关联：`weft.digest` 生成 diff 摘要，`weft.submit` 校验 evidence 的 `artifact_digest` 并随冻结输入保存，`evidence_commands` 可在冻结前自动执行命令并合并 evidence；`fail` / `error` 证据分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`。`weft.run_evidence` 供单独执行/预览。
-- Criteria Catalog：内置 `code_review` / `security_review` 两个 profile；`weft.upsert_profile` 写入数据库自定义 profile，`weft.get_capabilities` 返回来源与 `schema_version`；`schema_migrations` 记录 DB schema 版本。
+- 证据关联：`weft.digest` 生成 diff 摘要，`weft.submit` 校验 evidence 的 `artifact_digest` 并随冻结输入保存，`evidence_commands` 可在冻结前自动执行命令并合并 evidence；`fail` / `error` 证据分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`。`weft.run_evidence` 供单独执行/预览；设置 `WEFT_EVIDENCE_SANDBOX=1` 时使用 Seatbelt 限制宿主 home 与网络。
+- Criteria Catalog：内置 `code_review` / `security_review` 两个 profile；`weft.list_profiles` / `weft.upsert_profile` / `weft.delete_profile` 管理数据库自定义 profile，`weft.get_capabilities` 返回来源与 `schema_version`；`schema_migrations` 记录 DB schema 版本。
 - 人工裁决与重试：`weft.submit_resolution` 记录人工决策并将指定 finding 标记为 verified，Decision 增加 `human_resolution` 与 `final_decision`；`weft.retry` 对失败/超时 Job 重新排队并保留 Attempt 历史。
-- 基准与默认测试：对照脚本扩充到 6 个案例；默认测试覆盖并行聚合、语义匹配、事实冲突、门禁分支、证据/profile、人工裁决、重试、独立 Attempt 迁移、证据执行、运行时 profile 与旧库迁移；live 用例验证两个真实适配器的并行、定向复审与提案比较。
+- 基准与默认测试：对照脚本扩充到 8 个案例；默认测试覆盖并行聚合、语义匹配与语料、事实冲突、门禁分支、证据/profile、人工裁决、重试、独立 Attempt 迁移、证据执行/沙箱、运行时 profile 与旧库迁移；live 用例验证两个真实适配器的并行、定向复审与提案比较。
 
-**质量改进完成（2026-11-30）**：语义候选匹配与 `FACTUAL_CONFLICT`、基准案例扩充、独立 Attempt 表、证据执行（显式 `weft.run_evidence` 与提交时 opt-in `evidence_commands`）、运行时 Catalog 与 DB schema 版本均已落地。`verified` 默认仍为 `unverified`，基准集可继续扩充以评估收益。
+**质量改进完成（2026-11-30）**：语义候选匹配与 `FACTUAL_CONFLICT`、基准案例扩充、独立 Attempt 表、证据执行（显式 `weft.run_evidence`、提交时 opt-in `evidence_commands` 与可选 Seatbelt 沙箱）、运行时 Catalog 与 DB schema 版本均已落地。`verified` 默认仍为 `unverified`，基准集与语义语料可继续扩充以评估收益。
 
 ### Phase 3 — 高级协作
 

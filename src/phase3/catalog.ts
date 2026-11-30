@@ -24,6 +24,12 @@ export const profileUpsertSchema = z.strictObject({
 
 export type ProfileUpsert = z.infer<typeof profileUpsertSchema>;
 
+export const profileDeleteSchema = z.strictObject({
+  profile_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9._-]+$/),
+});
+
+export type ProfileDelete = z.infer<typeof profileDeleteSchema>;
+
 export interface RuntimeProfile {
   id: string;
   version: string;

@@ -9,7 +9,7 @@ import {
 import { aggregate, type Aggregation, type AggregationJob, type StoredResult } from "../phase2/aggregate.js";
 import { allProfiles, criteriaProfile, type CriteriaProfile, type Criterion } from "../phase2/catalog.js";
 import { decide, type PriorResolutionSummary } from "../phase2/policy.js";
-import { profileUpsertSchema, type ProfileUpsert, type RuntimeProfile } from "../phase3/catalog.js";
+import { profileDeleteSchema, profileUpsertSchema, type ProfileDelete, type ProfileUpsert, type RuntimeProfile } from "../phase3/catalog.js";
 import { compareSchema, compareReviews } from "../phase3/compare.js";
 import type { ReviewRecord } from "../phase3/record.js";
 import { statsSchema, summarize } from "../phase3/stats.js";
@@ -21,6 +21,7 @@ import {
 type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "timed_out";
 type SessionStatus = JobStatus | "incomplete";
 type Outcome = Exclude<JobStatus, "queued" | "running">;
+const SCHEMA_VERSION = 3;
 
 export interface Attempt {
   id: string;
@@ -224,13 +225,14 @@ export class Queue {
           applied_at TEXT NOT NULL
         );
       `);
-      this.db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?)")
-        .run(new Date().toISOString());
+      const currentVersion = this.schemaVersion();
       if (!this.columns("reviews").includes("parent_review_id")) {
         this.db.exec("ALTER TABLE reviews ADD COLUMN parent_review_id TEXT");
       }
       if (tables.has("reviews_v1")) this.migrateLegacy();
-      this.migrateAttempts();
+      if (currentVersion < SCHEMA_VERSION) this.migrateAttempts();
+      this.db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+        .run(SCHEMA_VERSION, new Date().toISOString());
     });
   }
 
@@ -260,7 +262,6 @@ export class Queue {
     const insert = this.db.prepare(`INSERT OR IGNORE INTO attempts
       (attempt_id, job_id, worker_id, started_at, process_group, process_started_at, process_observed_at, finished_at, status, reason)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    const clear = this.db.prepare("UPDATE jobs SET attempts = '[]' WHERE job_id = ?");
     for (const row of rows) {
       let attempts: Attempt[];
       try {
@@ -279,7 +280,6 @@ export class Queue {
           attempt.status ?? "interrupted", attempt.reason ?? null,
         );
       }
-      clear.run(row.job_id);
     }
   }
 
@@ -363,6 +363,17 @@ export class Queue {
       criteria: request.criteria,
       source: "database",
     };
+  }
+
+  deleteProfile(value: unknown) {
+    const request = profileDeleteSchema.parse(value) as ProfileDelete;
+    if (allProfiles().some((profile) => profile.id === request.profile_id)) {
+      throw new Error("Built-in profiles cannot be deleted");
+    }
+    return this.transaction(() => {
+      const result = this.db.prepare("DELETE FROM profiles WHERE profile_id = ?").run(request.profile_id);
+      return { profile_id: request.profile_id, deleted: Number(result.changes) > 0 };
+    });
   }
 
   schemaVersion(): number {

@@ -143,16 +143,29 @@ const STOPWORDS = new Set([
   "a", "an", "the", "is", "are", "was", "were", "to", "of", "and", "or",
   "in", "on", "for", "with", "this", "that", "it", "be", "as", "by", "from", "at",
 ]);
+const ALIASES: Record<string, string> = {
+  validation: "valid", validate: "valid", validated: "valid", validating: "valid", unvalidated: "valid",
+  authorization: "auth", authorize: "auth", authenticated: "auth", authentication: "auth", authz: "auth",
+  configuration: "config", configured: "config", configuring: "config",
+  concurrency: "concurrent", missing: "missing", lacks: "missing", lack: "missing", absent: "missing",
+};
+
+function stem(word: string): string {
+  if (ALIASES[word]) return ALIASES[word];
+  if (word.length > 4 && word.endsWith("ing")) return word.slice(0, -3);
+  if (word.length > 4 && word.endsWith("ed")) return word.slice(0, -2);
+  if (word.length > 3 && word.endsWith("s") && !word.endsWith("ss")) return word.slice(0, -1);
+  return word;
+}
 
 function tokenize(text: string): Set<string> {
   const normalized = text.toLowerCase();
   const tokens = new Set<string>();
   for (const word of normalized.match(/[a-z0-9]+/g) ?? []) {
-    if (word.length > 1 && !STOPWORDS.has(word)) tokens.add(word);
+    if (word.length > 1 && !STOPWORDS.has(word)) tokens.add(stem(word));
   }
   for (const run of normalized.match(/[一-鿿]+/g) ?? []) {
-    if (run.length === 1) tokens.add(run);
-    else for (let index = 0; index < run.length - 1; index++) tokens.add(run.slice(index, index + 2));
+    for (const character of run) tokens.add(character);
   }
   return tokens;
 }
@@ -176,7 +189,7 @@ function compatibleClaim(a: StoredFinding, b: StoredFinding): boolean {
 }
 
 function semanticMatch(a: StoredFinding, b: StoredFinding): boolean {
-  return compatibleClaim(a, b) && similarity(a, b) >= 0.55;
+  return compatibleClaim(a, b) && similarity(a, b) >= 0.4;
 }
 
 function factualConflict(a: StoredFinding, b: StoredFinding): boolean {

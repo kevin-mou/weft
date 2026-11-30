@@ -54,7 +54,7 @@ WEFT_TEST_CODEX_AUTH_FILE="$HOME/.codex/auth.json" npm run phase0
 
 ## 双模型对照
 
-`compare.ts` 用同一份冻结输入调用两个适配器。当前 6 个案例覆盖幂等/状态回归、覆盖语义、负数与小数校验、无副作用数组变换和等价字符串归一化；样例和预期在脚本中定义，结果以 JSONL 写到标准输出。配置 Worker 使用的 Codex 测试认证与 Claude 提供商后，从工程根目录运行：
+`compare.ts` 用同一份冻结输入调用两个适配器。当前 8 个案例覆盖幂等/状态回归、覆盖语义、负数与小数校验、无副作用数组变换、等价字符串归一化、零分母保护与前缀判断；样例和预期在脚本中定义，结果以 JSONL 写到标准输出。配置 Worker 使用的 Codex 测试认证与 Claude 提供商后，从工程根目录运行：
 
 ```sh
 WEFT_CODEX_AUTH_FILE="/absolute/path/to/test-codex-auth.json" npm run phase2:compare

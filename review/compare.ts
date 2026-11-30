@@ -86,6 +86,32 @@ const cases = [
     entry: "normalize",
     targetMeetsRequirement: true,
   },
+  {
+    id: "safe-division",
+    requirement: "Return numerator divided by denominator. Return null when the denominator is zero. Inputs are finite numbers; do not throw.",
+    base: `export function divide(numerator, denominator) {
+  return denominator === 0 ? null : numerator / denominator;
+}`,
+    target: `export function divide(numerator, denominator) {
+  return numerator / denominator;
+}`,
+    check: `divide(4, 2) === 2 && divide(1, 0) === null`,
+    entry: "divide",
+    targetMeetsRequirement: false,
+  },
+  {
+    id: "prefix-check",
+    requirement: "Return true only when the input string starts with the letter v. Inputs are strings.",
+    base: `export function startsWithV(value) {
+  return value.length > 0 && value[0] === "v";
+}`,
+    target: `export function startsWithV(value) {
+  return value.startsWith("v");
+}`,
+    check: `startsWithV("v1") && !startsWithV("x1") && !startsWithV("")`,
+    entry: "startsWithV",
+    targetMeetsRequirement: true,
+  },
 ];
 
 async function main() {
