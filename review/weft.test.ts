@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, test } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -15,7 +16,8 @@ import { aggregate, type StoredResult } from "../src/phase2/aggregate.js";
 import { decide } from "../src/phase2/policy.js";
 import { normalizeProposalResult } from "../src/phase3/proposals.js";
 import { checkExitCode, parseCheckArgs } from "../src/phase3/ci.js";
-import { runEvidence } from "../src/phase3/evidence.js";
+import { evidenceSandboxSupported, runEvidence } from "../src/phase3/evidence.js";
+import { cases } from "./cases.js";
 
 let temp: string | undefined;
 function fixture() {
@@ -142,23 +144,26 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
   expect(profiles[0].criteria.every((id) => typeof id === "string")).toBe(true);
   const digest = await client.callTool({ name: "weft.digest", arguments: { artifact: request.artifact } });
   expect((digest.structuredContent as { content_digest: string }).content_digest).toMatch(/^sha256:[0-9a-f]{64}$/);
-  const submitted = await client.callTool({
-    name: "weft.submit",
-    arguments: {
-      ...request,
-      evidence_commands: [{ command: ["/bin/echo", "auto"], timeout_ms: 5000 }],
-    },
-  })
-    .finally(() => client.close());
+  const submitArgs = {
+    ...request,
+    evidence_commands: [{
+      command: ["/bin/sh", "-c", "printf x >> evidence-marker"], timeout_ms: 5000,
+    }],
+  };
+  const submitted = await client.callTool({ name: "weft.submit", arguments: submitArgs });
   const handle = submitted.structuredContent as { review_id: string };
   expect(handle).toMatchObject({ status: "queued" });
+  const replay = await client.callTool({ name: "weft.submit", arguments: submitArgs });
+  expect(replay.structuredContent).toMatchObject({ review_id: handle.review_id });
+  expect(readFileSync(path.join(workspace, "evidence-marker"), "utf8")).toBe("x");
+  await client.close();
   const reconnect = await connect();
   try {
     const args = { review_id: handle.review_id };
     expect((await reconnect.callTool({ name: "weft.get", arguments: args })).structuredContent)
       .toMatchObject({
         status: "queued",
-        input: { evidence: [expect.objectContaining({ status: "pass", tool: "/bin/echo" })] },
+        input: { evidence: [expect.objectContaining({ status: "pass", tool: "/bin/sh" })] },
       });
     expect((await reconnect.callTool({ name: "weft.cancel", arguments: args })).structuredContent)
       .toMatchObject({ status: "cancelled" });
@@ -1029,10 +1034,30 @@ test("custom criteria profiles are versioned and used by reviews", () => {
       ],
     })).toThrow(/Duplicate/);
 
-    queue.submit({ ...request, review_profile: "docs_review", idempotency_key: "custom-profile" });
+    const submitted = queue.submit({ ...request, review_profile: "docs_review", idempotency_key: "custom-profile" });
     const job = queue.claim("custom")!;
     expect(job.input.criteria.map(({ id }) => id)).toEqual(["DOC.CLARITY", "DOC.EXAMPLES"]);
     expect(job.input.criteria_version).toBe("docs-v1");
+    const coverage = {
+      checked_criteria: job.input.criteria.map(({ id }) => id),
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    };
+    queue.finish(job.job_id, job.attempt, "succeeded", null, normalizeResult(job.input, {
+      verdict: "pass", coverage, findings: [], scope_note: "",
+    }));
+    const rereview = queue.rereview({
+      previous_review_id: submitted.review_id,
+      review_mode: "cross_review", generator: "claude", members: ["codex"],
+      artifact: request.artifact, idempotency_key: "custom-rereview",
+    });
+    const targeted = queue.claim("custom-rereview")!;
+    expect(targeted.input.review_type).toBe("targeted_review");
+    expect(targeted.input.review_profile).toBe("docs_review");
+    expect(targeted.input.criteria.map(({ id }) => id)).toEqual(["DOC.CLARITY", "DOC.EXAMPLES"]);
+    expect(targeted.input.criteria_version).toBe("docs-v1");
+    queue.cancel(rereview.review_id);
     expect(() => queue.deleteProfile({ profile_id: "code_review" })).toThrow(/Built-in/);
     expect(queue.deleteProfile({ profile_id: "docs_review" }).deleted).toBe(true);
     expect(queue.listProfiles().find(({ id }) => id === "docs_review")).toBeUndefined();
@@ -1041,6 +1066,12 @@ test("custom criteria profiles are versioned and used by reviews", () => {
     queue.close();
   }
 }, 10_000);
+
+test("evidence sandbox support is platform-gated", () => {
+  expect(evidenceSandboxSupported("darwin")).toBe(true);
+  expect(evidenceSandboxSupported("linux")).toBe(false);
+  expect(evidenceSandboxSupported("win32")).toBe(false);
+});
 
 test("evidence execution is opt-in and records command results", async () => {
   const { workspace, request } = fixture();
@@ -1562,10 +1593,68 @@ test("proposal comparison ranks independent proposals without consensus aggregat
     queue.finish(failedJob.job_id, failedJob.attempt, "failed", "ADAPTER_EXECUTION_FAILED");
     expect(queue.stats({}).jobs.invalid).toBe(1);
     expect(queue.get(failedReview.review_id).status).toBe("queued");
+    queue.cancel(failedReview.review_id);
+
+    queue.upsertProfile({
+      profile_id: "proposal_review",
+      version: "proposal-v1",
+      criteria: [{ id: "FIT", text: "Check that the proposal fits the requirements." }],
+    });
+    const customProposal = queue.compareProposals({
+      ...baseRequest, review_profile: "proposal_review", idempotency_key: "proposals-custom",
+    });
+    const customJob = queue.claim("p6")!;
+    expect(customJob.input.criteria.map(({ id }) => id)).toEqual(["FIT"]);
+    expect(customJob.input.criteria_version).toBe("proposal-v1");
+    queue.cancel(customProposal.review_id);
   } finally {
     queue.close();
   }
 }, 10_000);
+
+test("benchmark cases preserve their base and target oracles", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "weft-bench-"));
+  try {
+    for (const sample of cases) {
+      const dir = path.join(root, sample.id);
+      mkdirSync(dir);
+      const file = path.join(dir, "case.mjs");
+      const checkFile = path.join(dir, "check.mjs");
+      const git = (...args: string[]) => execFileSync("/usr/bin/git", ["-C", dir, ...args], {
+        encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      git("init", "-q");
+      git("config", "user.email", "bench@example.invalid");
+      git("config", "user.name", "Weft Benchmark");
+      writeFileSync(checkFile, `import { ${sample.entry} } from ${JSON.stringify(pathToFileURL(file).href)};
+process.stdout.write(String(Boolean(${sample.check})));\n`);
+      const check = () => execFileSync(process.execPath, [checkFile], { encoding: "utf8" }).trim() === "true";
+      writeFileSync(file, sample.base + "\n");
+      git("add", "case.mjs");
+      git("commit", "-qm", "base");
+      expect(check(), `${sample.id} base`).toBe(true);
+      writeFileSync(file, sample.target + "\n");
+      git("commit", "-qam", "target");
+      expect(check(), `${sample.id} target`).toBe(sample.targetMeetsRequirement);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test.skipIf(!process.env.WEFT_LIVE_REVIEW)("live benchmark comparison covers every case", () => {
+  const tsx = path.resolve("node_modules/tsx/dist/cli.mjs");
+  const run = spawnSync(process.execPath, [tsx, "review/compare.ts"], {
+    cwd: process.cwd(), env: { ...process.env }, encoding: "utf8",
+    timeout: 580_000, maxBuffer: 16 * 1024 * 1024,
+  });
+  expect(run.error).toBeUndefined();
+  expect(run.status, run.stderr).toBe(0);
+  const lines = run.stdout.trim().split("\n").filter(Boolean)
+    .map((line) => JSON.parse(line) as { status: string });
+  expect(lines).toHaveLength(cases.length * 2);
+  expect(lines.every((line) => line.status === "succeeded")).toBe(true);
+}, 600_000);
 
 test("stats summarize decisions, findings, evidence, and latency", () => {
   const { workspace, state, request } = fixture();
@@ -1741,6 +1830,15 @@ test("CI check reports usage errors with a distinct exit code", () => {
   ], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 20_000 });
   expect(run.status).toBe(4);
   expect(run.stderr).toContain("--base is required");
+}, 20_000);
+
+test("CI check reports workspace errors with exit 4", () => {
+  const { workspace, home } = fixture();
+  const cli = path.resolve("dist/src/cli.js");
+  const run = spawnSync(process.execPath, [
+    cli, "check", path.join(workspace, "missing"),
+  ], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 20_000 });
+  expect(run.status).toBe(4);
 }, 20_000);
 
 test("CI check cancels at timeout when no worker is running", () => {

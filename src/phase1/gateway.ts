@@ -27,14 +27,16 @@ export async function gateway(workspace: string, state: string) {
     inputSchema: submitWithEvidenceSchema,
   }, async (data) => {
     const { evidence_commands: commands, ...request } = data;
-    if (commands.length === 0 || queue.hasKey(request.idempotency_key)) {
-      return reply(queue.submit(request));
+    if (commands.length === 0) return reply(queue.submit(request));
+    const canonical = { ...request, evidence_commands: commands };
+    if (queue.hasKey(request.idempotency_key)) {
+      return reply(queue.submit(request, canonical));
     }
     const evidence = [...request.evidence];
     for (const command of commands) {
       evidence.push(await runEvidence(workspace, { artifact: request.artifact, ...command }));
     }
-    return reply(queue.submit({ ...request, evidence }));
+    return reply(queue.submit({ ...request, evidence }, canonical));
   });
   server.registerTool("weft.rereview", {
     description: "Review a new diff against the findings of a completed review.",

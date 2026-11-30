@@ -24,6 +24,10 @@ export const evidenceExecutionSchema = z.strictObject({
 
 export type EvidenceExecution = z.infer<typeof evidenceExecutionSchema>;
 
+export function evidenceSandboxSupported(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "darwin";
+}
+
 function quote(value: string): string {
   return JSON.stringify(value);
 }
@@ -51,7 +55,7 @@ export async function runEvidence(workspace: string, request: EvidenceExecution)
   const frozen = diffArtifact(workspace, request.artifact);
   const bin = resolveCommand(request.command[0]);
   const sandboxed = process.env.WEFT_EVIDENCE_SANDBOX === "1";
-  if (sandboxed && process.platform !== "darwin") {
+  if (sandboxed && !evidenceSandboxSupported()) {
     throw new Error("Evidence sandbox is only available on macOS");
   }
   const temp = sandboxed ? mkdtempSync(path.join(realpathSync(os.tmpdir()), "weft-evidence-")) : undefined;

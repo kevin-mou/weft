@@ -572,7 +572,7 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 默认可选 `code_revi
 - 证据关联：`weft.digest` 生成 diff 摘要，`weft.submit` 校验 evidence 的 `artifact_digest` 并随冻结输入保存，`evidence_commands` 可在冻结前自动执行命令并合并 evidence；`fail` / `error` 证据分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`。`weft.run_evidence` 供单独执行/预览；设置 `WEFT_EVIDENCE_SANDBOX=1` 时使用 Seatbelt 限制宿主 home 与网络。
 - Criteria Catalog：内置 `code_review` / `security_review` 两个 profile；`weft.list_profiles` / `weft.upsert_profile` / `weft.delete_profile` 管理数据库自定义 profile，`weft.get_capabilities` 返回来源与 `schema_version`；`schema_migrations` 记录 DB schema 版本。
 - 人工裁决与重试：`weft.submit_resolution` 记录人工决策并将指定 finding 标记为 verified，Decision 增加 `human_resolution` 与 `final_decision`；`weft.retry` 对失败/超时 Job 重新排队并保留 Attempt 历史。
-- 基准与默认测试：对照脚本扩充到 8 个案例；默认测试覆盖并行聚合、语义匹配与语料、事实冲突、门禁分支、证据/profile、人工裁决、重试、独立 Attempt 迁移、证据执行/沙箱、运行时 profile 与旧库迁移；live 用例验证两个真实适配器的并行、定向复审与提案比较。
+- 基准与默认测试：对照脚本扩充到 8 个案例；默认测试验证每个案例的基线/目标 oracle，并覆盖并行聚合、语义匹配与语料、事实冲突、门禁分支、证据/profile、人工裁决、重试、独立 Attempt 迁移、证据执行/沙箱、运行时 profile 与旧库迁移；live 用例验证两个真实适配器的并行、定向复审、提案比较，以及完整基准对比。
 
 **质量改进完成（2026-11-30）**：语义候选匹配与 `FACTUAL_CONFLICT`、基准案例扩充、独立 Attempt 表、证据执行（显式 `weft.run_evidence`、提交时 opt-in `evidence_commands` 与可选 Seatbelt 沙箱）、运行时 Catalog 与 DB schema 版本均已落地。`verified` 默认仍为 `unverified`，基准集与语义语料可继续扩充以评估收益。
 

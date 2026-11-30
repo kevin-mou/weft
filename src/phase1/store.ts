@@ -449,10 +449,10 @@ export class Queue {
     return this.db.prepare("SELECT 1 FROM reviews WHERE key = ?").get(key) !== undefined;
   }
 
-  submit(value: unknown) {
+  submit(value: unknown, canonicalValue?: unknown) {
     const request = submitSchema.parse(value);
     validateRequest(request);
-    const canonical = JSON.stringify(request);
+    const canonical = JSON.stringify(canonicalValue ?? request);
     const existing = this.replayForKey(request.idempotency_key, canonical);
     if (existing) return existing;
 

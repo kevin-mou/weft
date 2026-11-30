@@ -82,6 +82,6 @@ npm run typecheck
 npm test
 ```
 
-已配置两个 CLI 的测试认证时，可通过 `WEFT_LIVE_REVIEW=1 npm test` 执行双向 MCP 集成测试。测试只把生成的样例 diff 送审。
+已配置两个 CLI 的测试认证时，可通过 `WEFT_LIVE_REVIEW=1 npm test` 执行双向 MCP 集成测试；完整基准对比也会作为 live 测试运行。测试只把生成的样例 diff 送审。
 
 适配器隔离探针和双模型对照的运行方式见[审查复验](review/README.md)。
