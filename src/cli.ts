@@ -20,16 +20,21 @@ async function main() {
   const state = path.join(os.homedir(), ".weft", createHash("sha256").update(workspace).digest("hex"));
   if (mode === "gateway") return gateway(workspace, state);
   if (mode === "check") {
-    const options = parseCheckArgs(rest);
-    const result = await runCheck(workspace, state, options);
-    if (options.json) {
-      process.stdout.write(JSON.stringify(result.record, null, 2) + "\n");
-    } else {
-      const summary = checkSummary(result.record);
-      const decision = summary.final_decision ?? summary.decision ?? "none";
-      process.stdout.write(`weft check: ${String(summary.status)} decision=${decision} review_id=${String(summary.review_id)}\n`);
+    try {
+      const options = parseCheckArgs(rest);
+      const result = await runCheck(workspace, state, options);
+      if (options.json) {
+        process.stdout.write(JSON.stringify(result.record, null, 2) + "\n");
+      } else {
+        const summary = checkSummary(result.record);
+        const decision = summary.final_decision ?? summary.decision ?? "none";
+        process.stdout.write(`weft check: ${String(summary.status)} decision=${decision} review_id=${String(summary.review_id)}\n`);
+      }
+      process.exitCode = result.exitCode;
+    } catch (error) {
+      process.stderr.write(`weft: ${error instanceof Error ? error.message : "unexpected failure"}\n`);
+      process.exitCode = 4;
     }
-    process.exitCode = result.exitCode;
     return;
   }
   const timeoutMs = Number(process.env.WEFT_REVIEW_TIMEOUT_MS ?? 120_000);
@@ -41,5 +46,5 @@ async function main() {
 
 main().catch((error: unknown) => {
   process.stderr.write(`weft: ${error instanceof Error ? error.message : "unexpected failure"}\n`);
-  process.exitCode = 1;
+  process.exitCode = process.argv[2] === "check" ? 4 : 1;
 });

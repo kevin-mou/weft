@@ -133,7 +133,9 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
     artifact: request.artifact, command: ["/bin/echo", "mcp"], timeout_ms: 5000,
   } });
   expect(evidence.structuredContent).toMatchObject({ status: "pass", tool: "/bin/echo" });
-  expect((capabilities.structuredContent as { profiles: unknown[] }).profiles).toHaveLength(2);
+  const profiles = (capabilities.structuredContent as { profiles: Array<{ criteria: unknown[] }> }).profiles;
+  expect(profiles).toHaveLength(2);
+  expect(profiles[0].criteria.every((id) => typeof id === "string")).toBe(true);
   const digest = await client.callTool({ name: "weft.digest", arguments: { artifact: request.artifact } });
   expect((digest.structuredContent as { content_digest: string }).content_digest).toMatch(/^sha256:[0-9a-f]{64}$/);
   const submitted = await client.callTool({
@@ -1634,6 +1636,16 @@ test("CI check replays a completed review and exits by its decision", () => {
     status: "succeeded",
     decision: { decision: "pass", final_decision: "pass" },
   });
+}, 20_000);
+
+test("CI check reports usage errors with a distinct exit code", () => {
+  const { workspace, home, request } = fixture();
+  const cli = path.resolve("dist/src/cli.js");
+  const run = spawnSync(process.execPath, [
+    cli, "check", workspace, "--target", request.artifact.target_revision,
+  ], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 20_000 });
+  expect(run.status).toBe(4);
+  expect(run.stderr).toContain("--base is required");
 }, 20_000);
 
 test("CI check cancels at timeout when no worker is running", () => {

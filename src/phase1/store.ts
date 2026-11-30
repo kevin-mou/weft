@@ -256,7 +256,7 @@ export class Queue {
   }
 
   private migrateAttempts() {
-    const rows = this.db.prepare("SELECT job_id, attempts FROM jobs").all() as unknown as Array<{ job_id: string; attempts: string }>;
+    const rows = this.db.prepare("SELECT job_id, attempts FROM jobs WHERE attempts != '[]'").all() as unknown as Array<{ job_id: string; attempts: string }>;
     const insert = this.db.prepare(`INSERT OR IGNORE INTO attempts
       (attempt_id, job_id, worker_id, started_at, process_group, process_started_at, process_observed_at, finished_at, status, reason)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);

@@ -485,7 +485,7 @@ Worker 设置执行超时，并在超时或取消时以进程组为单位终止�
 
 Phase 2 已接收外部 CI 或调用方提交的证据，记录类型、状态（pass / fail / error / skipped）、工具版本、产物指纹与执行时间。`artifact_digest` 必须等于冻结 diff 的 `content_digest`（可用 `weft.digest` 获取），否则拒绝提交；证据随冻结输入保存。`fail` / `error` 证据进入门禁（`EVIDENCE_FAILED` / `EVIDENCE_ERROR`）。
 
-`weft.run_evidence` 提供受控的本地执行入口：仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行命令，使用净化环境与超时/进程组清理，返回 evidence 记录。`weft.submit` 的 `evidence_commands` 在冻结前自动执行同一 runner，并把结果并入 evidence；它不会绕过人工决定是否提交，命令输出写入 evidence `details` 前截断到 4000 字符。该入口不提供文件系统沙箱，只应运行可信命令；审查适配器仍保持不能执行命令的隔离定位。
+`weft.run_evidence` 提供受控的本地执行入口：仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行命令，使用净化环境与超时/进程组清理，返回 evidence 记录。`weft.submit` 的 `evidence_commands` 在首次冻结前自动执行同一 runner，并把结果并入 evidence；同一幂等键重放不会重复执行。它不会绕过人工决定是否提交，命令输出写入 evidence `details` 前截断到 4000 字符。该入口不提供文件系统沙箱，只应运行可信命令；审查适配器仍保持不能执行命令的隔离定位。
 
 ---
 
@@ -572,7 +572,7 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 默认可选 `code_revi
 - 人工裁决与重试：`weft.submit_resolution` 记录人工决策并将指定 finding 标记为 verified，Decision 增加 `human_resolution` 与 `final_decision`；`weft.retry` 对失败/超时 Job 重新排队并保留 Attempt 历史。
 - 基准与默认测试：对照脚本扩充到 6 个案例；默认测试覆盖并行聚合、语义匹配、事实冲突、门禁分支、证据/profile、人工裁决、重试、独立 Attempt 迁移、证据执行、运行时 profile 与旧库迁移；live 用例验证两个真实适配器的并行、定向复审与提案比较。
 
-**质量改进完成（2026-11-30）**：语义候选匹配与 `FACTUAL_CONFLICT`、基准案例扩充、独立 Attempt 表、显式证据执行与运行时 Catalog/DB schema 版本均已落地。`verified` 默认仍为 `unverified`，基准集可继续扩充以评估收益。
+**质量改进完成（2026-11-30）**：语义候选匹配与 `FACTUAL_CONFLICT`、基准案例扩充、独立 Attempt 表、证据执行（显式 `weft.run_evidence` 与提交时 opt-in `evidence_commands`）、运行时 Catalog 与 DB schema 版本均已落地。`verified` 默认仍为 `unverified`，基准集可继续扩充以评估收益。
 
 ### Phase 3 — 高级协作
 
@@ -601,7 +601,7 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 默认可选 `code_revi
 
 - 直接向 workspace 的 SQLite 队列提交一次 code review 并等待终态；要求已有 `weft worker` 运行，检查本身不启动 Worker。
 - `--base` / `--target` 必填；支持 `--mode`、`--generator`、`--members`、`--profile`、`--idempotency-key`、`--timeout-ms` 与 `--json`。默认 `cross_review`、`generator=claude`、`members=codex`，默认幂等键由输入派生。
-- 退出码：`pass` / `pass_with_notes` / `warn` → 0，`block` → 1，`require_review` → 2，`incomplete`、失败或超时 → 3；超时会取消审查。`enforcement_mode` 仍为 advisory，CI 或人类决定是否实际阻断。
+- 退出码：`pass` / `pass_with_notes` / `warn` → 0，`block` → 1，`require_review` → 2，`incomplete`、失败或超时 → 3，参数/认证/提交错误 → 4；超时会取消审查。`enforcement_mode` 仍为 advisory，CI 或人类决定是否实际阻断。
 
 Phase 3 计划内功能已交付；后续质量改进项（语义匹配、`FACTUAL_CONFLICT`、基准扩充、独立 Attempt 表、显式证据执行、运行时 Catalog 与 schema 版本）也已完成。
 

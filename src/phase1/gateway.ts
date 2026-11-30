@@ -70,7 +70,12 @@ export async function gateway(workspace: string, state: string) {
     evidence_tools: ["weft.run_evidence"],
     profile_tools: ["weft.upsert_profile"],
     schema_version: queue.schemaVersion(),
-    profiles: queue.listProfiles(),
+    profiles: queue.listProfiles().map(({ id, version, criteria, source }) => ({
+      id,
+      version,
+      criteria: criteria.map((criterion) => criterion.id),
+      source,
+    })),
     evidence_statuses: ["pass", "fail", "error", "skipped"],
   }));
   server.registerTool("weft.submit_resolution", {
