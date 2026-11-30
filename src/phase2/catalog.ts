@@ -35,6 +35,10 @@ export function criteriaProfile(id: string): CriteriaProfile {
   return profile;
 }
 
+export function allProfiles(): CriteriaProfile[] {
+  return Object.values(profiles);
+}
+
 export function listProfiles() {
   return Object.values(profiles).map(({ id, version, criteria }) => ({
     id,

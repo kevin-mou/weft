@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { z } from "zod";
-import { criteriaProfile, type Criterion } from "../phase2/catalog.js";
+import { criteriaProfile, type CriteriaProfile, type Criterion } from "../phase2/catalog.js";
 
 export const reviewerSchema = z.enum(["claude", "codex"]);
 export type Reviewer = z.infer<typeof reviewerSchema>;
@@ -148,8 +148,12 @@ type FreezeRequest = {
   evidence: Evidence[];
 };
 
-export function freeze(workspace: string, request: FreezeRequest, previous?: PreviousReview): ReviewInput {
-  const profile = criteriaProfile(request.review_profile);
+export function freeze(
+  workspace: string,
+  request: FreezeRequest,
+  previous?: PreviousReview,
+  profile: CriteriaProfile = criteriaProfile(request.review_profile),
+): ReviewInput {
   const artifact = diffArtifact(workspace, request.artifact);
   return {
     schema_version: "1.0",

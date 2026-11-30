@@ -7,7 +7,9 @@ import {
   type PreviousFinding, type PreviousReview, type Rereview, type ReviewInput, type Reviewer, type Submit,
 } from "./contract.js";
 import { aggregate, type Aggregation, type AggregationJob, type StoredResult } from "../phase2/aggregate.js";
+import { allProfiles, criteriaProfile, type CriteriaProfile, type Criterion } from "../phase2/catalog.js";
 import { decide, type PriorResolutionSummary } from "../phase2/policy.js";
+import { profileUpsertSchema, type ProfileUpsert, type RuntimeProfile } from "../phase3/catalog.js";
 import { compareSchema, compareReviews } from "../phase3/compare.js";
 import type { ReviewRecord } from "../phase3/record.js";
 import { statsSchema, summarize } from "../phase3/stats.js";
@@ -55,6 +57,19 @@ interface JobRow {
   reason: string | null;
   created_at: string;
   updated_at: string;
+}
+
+interface AttemptRow {
+  attempt_id: string;
+  job_id: string;
+  worker_id: string;
+  started_at: string;
+  process_group: number | null;
+  process_started_at: string | null;
+  process_observed_at: string | null;
+  finished_at: string | null;
+  status: string;
+  reason: string | null;
 }
 
 interface LegacyRow {
@@ -176,6 +191,19 @@ export class Queue {
           updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS jobs_review_status ON jobs(review_id, status);
+        CREATE TABLE IF NOT EXISTS attempts (
+          attempt_id TEXT PRIMARY KEY,
+          job_id TEXT NOT NULL,
+          worker_id TEXT NOT NULL,
+          started_at TEXT NOT NULL,
+          process_group INTEGER,
+          process_started_at TEXT,
+          process_observed_at TEXT,
+          finished_at TEXT,
+          status TEXT NOT NULL,
+          reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS attempts_job_started ON attempts(job_id, started_at);
         CREATE TABLE IF NOT EXISTS resolutions (
           resolution_id TEXT PRIMARY KEY,
           review_id TEXT NOT NULL,
@@ -185,11 +213,24 @@ export class Queue {
           created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS resolutions_review ON resolutions(review_id);
+        CREATE TABLE IF NOT EXISTS profiles (
+          profile_id TEXT PRIMARY KEY,
+          version TEXT NOT NULL,
+          criteria TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version INTEGER PRIMARY KEY,
+          applied_at TEXT NOT NULL
+        );
       `);
+      this.db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?)")
+        .run(new Date().toISOString());
       if (!this.columns("reviews").includes("parent_review_id")) {
         this.db.exec("ALTER TABLE reviews ADD COLUMN parent_review_id TEXT");
       }
       if (tables.has("reviews_v1")) this.migrateLegacy();
+      this.migrateAttempts();
     });
   }
 
@@ -214,6 +255,34 @@ export class Queue {
     this.db.exec("DROP TABLE reviews_v1");
   }
 
+  private migrateAttempts() {
+    const rows = this.db.prepare("SELECT job_id, attempts FROM jobs").all() as unknown as Array<{ job_id: string; attempts: string }>;
+    const insert = this.db.prepare(`INSERT OR IGNORE INTO attempts
+      (attempt_id, job_id, worker_id, started_at, process_group, process_started_at, process_observed_at, finished_at, status, reason)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const clear = this.db.prepare("UPDATE jobs SET attempts = '[]' WHERE job_id = ?");
+    for (const row of rows) {
+      let attempts: Attempt[];
+      try {
+        attempts = JSON.parse(row.attempts) as Attempt[];
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(attempts)) continue;
+      for (const attempt of attempts) {
+        if (!attempt.id) continue;
+        insert.run(
+          attempt.id, row.job_id, attempt.worker_id ?? "legacy",
+          attempt.started_at ?? new Date().toISOString(),
+          attempt.process_group ?? null, attempt.process_started_at ?? null,
+          attempt.process_observed_at ?? null, attempt.finished_at ?? null,
+          attempt.status ?? "interrupted", attempt.reason ?? null,
+        );
+      }
+      clear.run(row.job_id);
+    }
+  }
+
   private transaction<T>(action: () => T): T {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -236,6 +305,70 @@ export class Queue {
 
   private jobRow(id: string): JobRow | undefined {
     return this.db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(id) as unknown as JobRow | undefined;
+  }
+
+  private attemptsFor(jobId: string): Attempt[] {
+    const rows = this.db.prepare("SELECT * FROM attempts WHERE job_id = ? ORDER BY rowid").all(jobId) as unknown as AttemptRow[];
+    return rows.map((row) => ({
+      id: row.attempt_id,
+      worker_id: row.worker_id,
+      started_at: row.started_at,
+      ...(row.process_group !== null ? { process_group: row.process_group } : {}),
+      ...(row.process_started_at !== null ? { process_started_at: row.process_started_at } : {}),
+      ...(row.process_observed_at !== null ? { process_observed_at: row.process_observed_at } : {}),
+      ...(row.finished_at !== null ? { finished_at: row.finished_at } : {}),
+      status: row.status as Attempt["status"],
+      ...(row.reason !== null ? { reason: row.reason } : {}),
+    }));
+  }
+
+  private resolveProfile(id: string): CriteriaProfile {
+    const row = this.db.prepare("SELECT version, criteria FROM profiles WHERE profile_id = ?")
+      .get(id) as unknown as { version: string; criteria: string } | undefined;
+    if (!row) return criteriaProfile(id);
+    return { id, version: row.version, criteria: JSON.parse(row.criteria) as Criterion[] };
+  }
+
+  listProfiles(): RuntimeProfile[] {
+    const builtins: RuntimeProfile[] = allProfiles().map(({ id, version, criteria }) => ({
+      id, version, criteria, source: "builtin",
+    }));
+    const rows = this.db.prepare("SELECT * FROM profiles ORDER BY rowid").all() as unknown as Array<{
+      profile_id: string; version: string; criteria: string;
+    }>;
+    const custom: RuntimeProfile[] = rows.map((row) => ({
+      id: row.profile_id,
+      version: row.version,
+      criteria: JSON.parse(row.criteria) as Criterion[],
+      source: "database",
+    }));
+    return [...builtins, ...custom];
+  }
+
+  upsertProfile(value: unknown): RuntimeProfile {
+    const request = profileUpsertSchema.parse(value) as ProfileUpsert;
+    if (allProfiles().some((profile) => profile.id === request.profile_id)) {
+      throw new Error("Built-in profiles cannot be overwritten");
+    }
+    this.transaction(() => {
+      this.db.prepare(`INSERT INTO profiles (profile_id, version, criteria, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(profile_id) DO UPDATE SET version = excluded.version,
+          criteria = excluded.criteria, updated_at = excluded.updated_at`)
+        .run(request.profile_id, request.version, JSON.stringify(request.criteria), new Date().toISOString());
+    });
+    return {
+      id: request.profile_id,
+      version: request.version,
+      criteria: request.criteria,
+      source: "database",
+    };
+  }
+
+  schemaVersion(): number {
+    const row = this.db.prepare("SELECT MAX(version) AS version FROM schema_migrations")
+      .get() as unknown as { version: number | null } | undefined;
+    return row?.version ?? 0;
   }
 
   private relationship(request: StoredRequest, reviewer: string): "same_tool" | "heterogeneous" | "independent" {
@@ -310,7 +443,7 @@ export class Queue {
 
     let input: ReviewInput;
     try {
-      input = freeze(this.workspace, request);
+      input = freeze(this.workspace, request, undefined, this.resolveProfile(request.review_profile));
     } catch (error) {
       const concurrent = this.replayForKey(request.idempotency_key, canonical);
       if (concurrent) return concurrent;
@@ -370,7 +503,7 @@ export class Queue {
 
     let input: ReviewInput;
     try {
-      input = freeze(this.workspace, normalized, priorReview);
+      input = freeze(this.workspace, normalized, priorReview, this.resolveProfile(reviewProfile));
     } catch (error) {
       const concurrent = this.replayForKey(request.idempotency_key, canonical);
       if (concurrent) return concurrent;
@@ -434,7 +567,7 @@ export class Queue {
     if (existing) return existing;
     let input: ReviewInput;
     try {
-      input = freezeProposals(this.workspace, request);
+      input = freezeProposals(this.workspace, request, this.resolveProfile(request.review_profile));
     } catch (error) {
       const concurrent = this.replayForKey(request.idempotency_key, canonical);
       if (concurrent) return concurrent;
@@ -456,7 +589,7 @@ export class Queue {
       reviewer: job.reviewer,
       job_status: job.status,
       relationship: this.relationship(request, job.reviewer),
-      attempts: JSON.parse(job.attempts) as Attempt[],
+      attempts: this.attemptsFor(job.job_id),
       result: job.result ? JSON.parse(job.result) as unknown : null,
       reason: job.reason,
       created_at: job.created_at,
@@ -510,13 +643,14 @@ export class Queue {
       reason_codes: decision?.reason_codes ?? [],
       human_resolution: Boolean(decision?.human_resolution),
       findings: decision?.aggregation?.findings ?? [],
+      factual_conflicts: decision?.aggregation?.factual_conflicts ?? [],
       prior_findings: decision?.aggregation?.prior_findings ?? [],
       prior_resolution: decision?.prior_resolution,
       invalid_jobs: invalidJobs,
       evidence: input.evidence ?? [],
       jobs: jobs.map((job) => ({
         status: job.status,
-        attempts: JSON.parse(job.attempts) as Attempt[],
+        attempts: this.attemptsFor(job.job_id),
       })),
       created_at: row.created_at,
       updated_at: row.updated_at,
@@ -578,19 +712,21 @@ export class Queue {
         .get() as unknown as JobRow | undefined;
       if (!job) return undefined;
       const now = new Date().toISOString();
-      const attempt: Attempt = {
-        id: randomUUID(), worker_id: worker, started_at: now, status: "running",
-      };
-      this.db.prepare(`UPDATE jobs SET status = 'running', attempt_id = ?, attempts = ?,
+      const attemptId = randomUUID();
+      this.db.prepare(`INSERT INTO attempts
+        (attempt_id, job_id, worker_id, started_at, status)
+        VALUES (?, ?, ?, ?, 'running')`)
+        .run(attemptId, job.job_id, worker, now);
+      this.db.prepare(`UPDATE jobs SET status = 'running', attempt_id = ?,
         result = NULL, reason = NULL, updated_at = ? WHERE job_id = ?`)
-        .run(attempt.id, JSON.stringify([...JSON.parse(job.attempts) as Attempt[], attempt]), now, job.job_id);
+        .run(attemptId, now, job.job_id);
       this.db.prepare("UPDATE reviews SET status = 'running', updated_at = ? WHERE review_id = ?")
         .run(now, job.review_id);
       const review = this.reviewRow(job.review_id)!;
       return {
         id: job.review_id,
         job_id: job.job_id,
-        attempt: attempt.id,
+        attempt: attemptId,
         input: JSON.parse(review.input) as ReviewInput,
         reviewer: job.reviewer as Reviewer,
       };
@@ -661,13 +797,9 @@ export class Queue {
     this.transaction(() => {
       const job = this.jobRow(jobId);
       if (!job || job.attempt_id !== attemptId) return;
-      const attempts: Attempt[] = JSON.parse(job.attempts);
-      Object.assign(attempts.at(-1)!, {
-        process_group: group,
-        process_started_at: processStartedAt,
-        process_observed_at: new Date().toISOString(),
-      });
-      this.db.prepare("UPDATE jobs SET attempts = ? WHERE job_id = ?").run(JSON.stringify(attempts), jobId);
+      this.db.prepare(`UPDATE attempts SET process_group = ?, process_started_at = ?, process_observed_at = ?
+        WHERE attempt_id = ? AND job_id = ?`)
+        .run(group, processStartedAt ?? null, new Date().toISOString(), attemptId, jobId);
     });
   }
 
@@ -690,15 +822,15 @@ export class Queue {
       const jobs = this.db.prepare("SELECT * FROM jobs WHERE status = 'running'").all() as unknown as JobRow[];
       const reviews = new Set<string>();
       for (const job of jobs) {
-        const attempt = (JSON.parse(job.attempts) as Attempt[]).at(-1);
+        const attempt = this.attemptsFor(job.job_id).at(-1);
         if (attempt?.process_group && groupGone(attempt.process_group, attempt.process_started_at)) {
-          const attempts = JSON.parse(job.attempts) as Attempt[];
-          Object.assign(attempts.at(-1)!, {
-            status: "interrupted", finished_at: new Date().toISOString(), reason: "WORKER_INTERRUPTED",
-          });
-          this.db.prepare(`UPDATE jobs SET status = 'queued', attempts = ?, result = NULL,
+          const now = new Date().toISOString();
+          this.db.prepare(`UPDATE attempts SET status = 'interrupted', finished_at = ?, reason = 'WORKER_INTERRUPTED'
+            WHERE attempt_id = ? AND job_id = ?`)
+            .run(now, attempt.id, job.job_id);
+          this.db.prepare(`UPDATE jobs SET status = 'queued', attempt_id = NULL, result = NULL,
             reason = 'WORKER_INTERRUPTED', updated_at = ? WHERE job_id = ?`)
-            .run(JSON.stringify(attempts), new Date().toISOString(), job.job_id);
+            .run(now, job.job_id);
         } else {
           this.updateJob(job, "failed", "RECOVERY_PROCESS_NOT_CONFIRMED");
         }
@@ -743,16 +875,15 @@ export class Queue {
   }
 
   private updateJob(job: JobRow, status: Outcome, reason: string | null, result?: unknown) {
-    const attempts = JSON.parse(job.attempts) as Attempt[];
     const now = new Date().toISOString();
-    if (job.status === "running" && attempts.length > 0) {
-      Object.assign(attempts.at(-1)!, {
-        status, finished_at: now, reason: reason ?? undefined,
-      });
+    if (job.status === "running" && job.attempt_id) {
+      this.db.prepare(`UPDATE attempts SET status = ?, finished_at = ?, reason = ?
+        WHERE attempt_id = ? AND job_id = ?`)
+        .run(status, now, reason, job.attempt_id, job.job_id);
     }
-    this.db.prepare(`UPDATE jobs SET status = ?, attempts = ?, reason = ?, result = ?, updated_at = ?
+    this.db.prepare(`UPDATE jobs SET status = ?, reason = ?, result = ?, updated_at = ?
       WHERE job_id = ?`)
-      .run(status, JSON.stringify(attempts), reason, result === undefined ? null : JSON.stringify(result), now, job.job_id);
+      .run(status, reason, result === undefined ? null : JSON.stringify(result), now, job.job_id);
   }
 
   private refreshReview(reviewId: string) {

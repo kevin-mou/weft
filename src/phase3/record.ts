@@ -1,5 +1,5 @@
 import type { Evidence } from "../phase1/contract.js";
-import type { AggregatedFinding, PriorFindingSummary } from "../phase2/aggregate.js";
+import type { AggregatedFinding, FactualConflict, PriorFindingSummary } from "../phase2/aggregate.js";
 import type { PriorResolutionSummary } from "../phase2/policy.js";
 
 export interface ReviewAttemptView {
@@ -32,6 +32,7 @@ export interface ReviewRecord {
   reason_codes: string[];
   human_resolution: boolean;
   findings: AggregatedFinding[];
+  factual_conflicts: FactualConflict[];
   prior_findings: PriorFindingSummary[];
   prior_resolution?: PriorResolutionSummary;
   invalid_jobs: string[];

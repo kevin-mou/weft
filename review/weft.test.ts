@@ -15,6 +15,7 @@ import { aggregate, type StoredResult } from "../src/phase2/aggregate.js";
 import { decide } from "../src/phase2/policy.js";
 import { normalizeProposalResult } from "../src/phase3/proposals.js";
 import { checkExitCode, parseCheckArgs } from "../src/phase3/ci.js";
+import { runEvidence } from "../src/phase3/evidence.js";
 
 let temp: string | undefined;
 function fixture() {
@@ -105,7 +106,8 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
   const connect = async () => {
     const client = new Client({ name: "weft-test", version: "1.0.0" });
     await client.connect(new StdioClientTransport({
-      command: process.execPath, args: [cli, "gateway", workspace], env: { HOME: home },
+      command: process.execPath, args: [cli, "gateway", workspace],
+      env: { HOME: home, WEFT_ALLOW_EVIDENCE_EXEC: "1" },
     }));
     return client;
   };
@@ -119,6 +121,18 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
   });
   const stats = await client.callTool({ name: "weft.stats", arguments: {} });
   expect(stats.structuredContent).toMatchObject({ window: { reviews: 0, completed: 0 } });
+  const profile = await client.callTool({ name: "weft.upsert_profile", arguments: {
+    profile_id: "docs_review",
+    version: "docs-v1",
+    criteria: [{ id: "DOC.CLARITY", text: "Check documentation clarity." }],
+  } });
+  expect(profile.structuredContent).toMatchObject({
+    id: "docs_review", version: "docs-v1", source: "database",
+  });
+  const evidence = await client.callTool({ name: "weft.run_evidence", arguments: {
+    artifact: request.artifact, command: ["/bin/echo", "mcp"], timeout_ms: 5000,
+  } });
+  expect(evidence.structuredContent).toMatchObject({ status: "pass", tool: "/bin/echo" });
   expect((capabilities.structuredContent as { profiles: unknown[] }).profiles).toHaveLength(2);
   const digest = await client.callTool({ name: "weft.digest", arguments: { artifact: request.artifact } });
   expect((digest.structuredContent as { content_digest: string }).content_digest).toMatch(/^sha256:[0-9a-f]{64}$/);
@@ -921,6 +935,126 @@ test("policy drives pass, verdict conflict, and incomplete decisions", () => {
   expect(decide(invalid)).toMatchObject({ decision: "incomplete", reason_codes: ["INVALID_REVIEW"] });
 });
 
+test("semantic matches and factual conflicts remain explicit", () => {
+  const finding = (title: string, issue: string, start: number) => ({
+    finding_id: `${title}:${start}`,
+    category: "correctness",
+    rule_id: "correctness",
+    severity: "major" as const,
+    location: { artifact_id: "snap", path: "example.txt", start_line: start, end_line: start },
+    title,
+    issue,
+    evidence: [{ type: "source_reference" as const, reference: `example.txt:${start}` }],
+    confidence: "high" as const,
+    suggestion: "",
+    verification_status: "unverified",
+  });
+  const result = (findings: ReturnType<typeof finding>[]) => ({
+    verdict: "fail" as const,
+    coverage: {
+      checked_criteria: ["correctness", "regression"],
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    },
+    findings,
+  });
+  const semantic = aggregate([
+    { job_id: "a", reviewer: "claude", status: "succeeded",
+      result: result([finding("missing input validation", "external input is not validated", 1)]) },
+    { job_id: "b", reviewer: "codex", status: "succeeded",
+      result: result([finding("missing input validation", "external input is not validated", 10)]) },
+  ]);
+  expect(semantic.findings).toHaveLength(1);
+  expect(semantic.findings[0]).toMatchObject({ type: "CONSENSUS", match: "semantic" });
+  expect(semantic.factual_conflicts).toEqual([]);
+
+  const conflict = aggregate([
+    { job_id: "a", reviewer: "claude", status: "succeeded",
+      result: result([finding("missing input validation", "external input is not validated", 1)]) },
+    { job_id: "b", reviewer: "codex", status: "succeeded",
+      result: result([finding("race condition in cache", "concurrent writes corrupt the cache", 1)]) },
+  ]);
+  expect(conflict.findings).toHaveLength(2);
+  expect(conflict.factual_conflicts).toHaveLength(1);
+  expect(conflict.factual_conflicts[0]).toMatchObject({
+    path: "example.txt", start_line: 1, similarity: 0,
+  });
+  expect(decide(conflict)).toMatchObject({
+    decision: "require_review", reason_codes: ["FACTUAL_CONFLICT"],
+  });
+});
+
+test("custom criteria profiles are versioned and used by reviews", () => {
+  const { workspace, state, request } = fixture();
+  const queue = new Queue(state, workspace);
+  try {
+    expect(queue.schemaVersion()).toBe(3);
+    const profile = queue.upsertProfile({
+      profile_id: "docs_review",
+      version: "docs-v1",
+      criteria: [
+        { id: "DOC.CLARITY", text: "Check that the change is understandable." },
+        { id: "DOC.EXAMPLES", text: "Check that examples match the behavior." },
+      ],
+    });
+    expect(profile).toMatchObject({ source: "database", version: "docs-v1" });
+    expect(queue.listProfiles().find(({ id }) => id === "docs_review")).toMatchObject({
+      version: "docs-v1", source: "database",
+    });
+    expect(() => queue.upsertProfile({
+      profile_id: "code_review", version: "override",
+      criteria: [{ id: "x", text: "x" }],
+    })).toThrow(/Built-in/);
+    expect(() => queue.upsertProfile({
+      profile_id: "docs_review", version: "docs-v2",
+      criteria: [
+        { id: "DOC.CLARITY", text: "a" },
+        { id: "DOC.CLARITY", text: "b" },
+      ],
+    })).toThrow(/Duplicate/);
+
+    queue.submit({ ...request, review_profile: "docs_review", idempotency_key: "custom-profile" });
+    const job = queue.claim("custom")!;
+    expect(job.input.criteria.map(({ id }) => id)).toEqual(["DOC.CLARITY", "DOC.EXAMPLES"]);
+    expect(job.input.criteria_version).toBe("docs-v1");
+  } finally {
+    queue.close();
+  }
+}, 10_000);
+
+test("evidence execution is opt-in and records command results", async () => {
+  const { workspace, request } = fixture();
+  const previous = process.env.WEFT_ALLOW_EVIDENCE_EXEC;
+  try {
+    delete process.env.WEFT_ALLOW_EVIDENCE_EXEC;
+    await expect(runEvidence(workspace, {
+      artifact: request.artifact, command: ["/bin/echo", "ok"], timeout_ms: 5000,
+    })).rejects.toThrow(/disabled/);
+
+    process.env.WEFT_ALLOW_EVIDENCE_EXEC = "1";
+    const passed = await runEvidence(workspace, {
+      artifact: request.artifact, command: ["/bin/echo", "ok"], timeout_ms: 5000,
+    });
+    expect(passed).toMatchObject({ status: "pass", tool: "/bin/echo" });
+    expect(passed.artifact_digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(passed.details).toContain("stdout");
+    expect(passed.details).toContain("ok");
+
+    const failed = await runEvidence(workspace, {
+      artifact: request.artifact, command: ["/bin/sh", "-c", "exit 7"], timeout_ms: 5000,
+    });
+    expect(failed.status).toBe("fail");
+    expect(failed.details).toContain("exit=7");
+    await expect(runEvidence(workspace, {
+      artifact: request.artifact, command: ["/bin/echo", "escape"], cwd: "..", timeout_ms: 5000,
+    })).rejects.toThrow(/workspace/);
+  } finally {
+    if (previous === undefined) delete process.env.WEFT_ALLOW_EVIDENCE_EXEC;
+    else process.env.WEFT_ALLOW_EVIDENCE_EXEC = previous;
+  }
+}, 15_000);
+
 test("evidence and profiles are validated and influence the advisory decision", () => {
   const { workspace, state, request } = fixture();
   const now = new Date().toISOString();
@@ -1507,6 +1641,37 @@ test("CI check cancels at timeout when no worker is running", () => {
     status: "cancelled", review_type: "code_review",
   });
 }, 20_000);
+
+test("legacy job attempts migrate into the attempts table", async () => {
+  const { workspace, state, request } = fixture();
+  const initial = new Queue(state, workspace);
+  const submitted = initial.submit(request);
+  initial.close();
+  const started = new Date().toISOString();
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path.join(state, "queue.sqlite"));
+  const legacyAttempt = {
+    id: "attempt-legacy", worker_id: "old-worker", started_at: started,
+    process_group: 4242, process_started_at: started, status: "running",
+  };
+  db.prepare("UPDATE jobs SET attempts = ?, attempt_id = ? WHERE review_id = ?")
+    .run(JSON.stringify([legacyAttempt]), legacyAttempt.id, submitted.review_id);
+  db.exec("DROP TABLE attempts");
+  db.close();
+
+  const queue = new Queue(state, workspace);
+  try {
+    const record = queue.get(submitted.review_id);
+    expect(record.jobs[0].attempts).toEqual([
+      expect.objectContaining({
+        id: "attempt-legacy", worker_id: "old-worker", process_group: 4242, status: "running",
+      }),
+    ]);
+    expect(record.attempts[0]).toMatchObject({ id: "attempt-legacy" });
+  } finally {
+    queue.close();
+  }
+}, 10_000);
 
 test("legacy single-job rows migrate to session/job storage", async () => {
   const { workspace, state, request } = fixture();

@@ -49,6 +49,7 @@ function summarize(evidence: Evidence[]): EvidenceSummary | undefined {
 export function decide(aggregation: Aggregation, evidence: Evidence[] = []): Decision {
   const summary = summarize(evidence);
   const prior = aggregation.prior_findings ?? [];
+  const factualConflicts = aggregation.factual_conflicts ?? [];
   const priorResolution: PriorResolutionSummary | undefined = prior.length > 0 ? {
     total: prior.length,
     fixed: prior.filter((finding) => finding.status === "fixed").length,
@@ -105,7 +106,9 @@ export function decide(aggregation: Aggregation, evidence: Evidence[] = []): Dec
   }
 
   if (aggregation.verdict_conflict) {
-    return finish("require_review", ["VERDICT_CONFLICT"], true);
+    const reasons = ["VERDICT_CONFLICT"];
+    if (factualConflicts.length > 0) reasons.push("FACTUAL_CONFLICT");
+    return finish("require_review", reasons, true);
   }
 
   const critical = aggregation.findings.filter((finding) => finding.severity === "critical");
@@ -118,8 +121,15 @@ export function decide(aggregation: Aggregation, evidence: Evidence[] = []): Dec
         ? "VERIFIED_CRITICAL_FINDING" : "UNVERIFIED_CRITICAL_FINDING");
     }
     reasons.push(...priorReasons("critical"));
+    if (factualConflicts.length > 0) reasons.push("FACTUAL_CONFLICT");
     if (aggregation.coverage_gap) reasons.push("COVERAGE_GAP");
     return finish(verified ? "block" : "require_review", reasons, true);
+  }
+
+  if (factualConflicts.length > 0) {
+    const reasons = ["FACTUAL_CONFLICT"];
+    if (aggregation.coverage_gap) reasons.push("COVERAGE_GAP");
+    return finish("require_review", reasons, true);
   }
 
   const major = aggregation.findings.filter((finding) => finding.severity === "major");

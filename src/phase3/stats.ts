@@ -94,6 +94,7 @@ export function summarize(records: ReviewRecord[], request: StatsRequest) {
       by_severity: count(findings.map((finding) => finding.severity)),
       by_type: count(findings.map((finding) => finding.type)),
       verified: findings.filter((finding) => finding.verified).length,
+      factual_conflicts: selected.reduce((total, record) => total + record.factual_conflicts.length, 0),
       severity_conflicts: findings.filter((finding) => finding.type === "SEVERITY_CONFLICT").length,
       unilateral_valid_rate: rate(unilateral.filter((finding) => finding.verified).length, unilateral.length),
       consensus_valid_rate: rate(consensus.filter((finding) => finding.verified).length, consensus.length),

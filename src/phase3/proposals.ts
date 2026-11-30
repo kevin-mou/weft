@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { criteriaProfile } from "../phase2/catalog.js";
+import { criteriaProfile, type CriteriaProfile } from "../phase2/catalog.js";
 import {
   diffArtifact, reviewerSchema, revisionSchema,
   type ReviewInput, type ProposalArtifact,
@@ -24,7 +24,11 @@ export type ProposalComparison = z.infer<typeof proposalComparisonSchema>;
 
 const digest = (text: string) => "sha256:" + createHash("sha256").update(text).digest("hex");
 
-export function freezeProposals(workspace: string, request: ProposalComparison): ReviewInput {
+export function freezeProposals(
+  workspace: string,
+  request: ProposalComparison,
+  profile: CriteriaProfile = criteriaProfile(request.review_profile),
+): ReviewInput {
   const proposalIds = new Set(request.proposals.map(({ proposal_id }) => proposal_id));
   if (proposalIds.size !== request.proposals.length) {
     throw new Error("Proposal IDs must be distinct");
@@ -33,7 +37,6 @@ export function freezeProposals(workspace: string, request: ProposalComparison):
   if (targetRevisions.size !== request.proposals.length) {
     throw new Error("Proposal target revisions must be distinct");
   }
-  const profile = criteriaProfile(request.review_profile);
   const proposals: ProposalArtifact[] = request.proposals.map((proposal) => {
     const frozen = diffArtifact(workspace, {
       type: "git_diff",

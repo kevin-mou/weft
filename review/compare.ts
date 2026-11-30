@@ -47,6 +47,45 @@ const cases = [
     entry: "hasCoverage",
     targetMeetsRequirement: true,
   },
+  {
+    id: "negative-number-validation",
+    requirement: "Return true only for integers from 0 through 100 inclusive. Inputs may be negative or fractional. The function must not mutate its input.",
+    base: `export function valid(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 100;
+}`,
+    target: `export function valid(value) {
+  return value <= 100;
+}`,
+    check: `valid(0) && valid(100) && !valid(-1) && !valid(101) && !valid(1.5)`,
+    entry: "valid",
+    targetMeetsRequirement: false,
+  },
+  {
+    id: "clean-array-transform",
+    requirement: "Return a new array containing each input value doubled. The input array must not be mutated.",
+    base: `export function doubled(values) {
+  return values.map((value) => value * 2);
+}`,
+    target: `export function doubled(values) {
+  return values.slice().map((value) => value * 2);
+}`,
+    check: `(() => { const source = [1, 2]; const result = doubled(source); return JSON.stringify(result) === "[2,4]" && JSON.stringify(source) === "[1,2]"; })()`,
+    entry: "doubled",
+    targetMeetsRequirement: true,
+  },
+  {
+    id: "username-normalization",
+    requirement: "Trim leading and trailing whitespace from a string, lowercase all characters, and return an empty string for empty input. Inputs are strings.",
+    base: `export function normalize(value) {
+  return value.trim().toLowerCase();
+}`,
+    target: `export function normalize(value) {
+  return value.replace(/^\\s+|\\s+$/g, "").toLowerCase();
+}`,
+    check: `normalize(" Ada ") === "ada" && normalize("") === ""`,
+    entry: "normalize",
+    targetMeetsRequirement: true,
+  },
 ];
 
 async function main() {

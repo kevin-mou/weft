@@ -35,18 +35,22 @@ MCP 客户端通过 stdio 启动 Gateway。把下方路径替换为本机绝对�
 }
 ```
 
+启用 `weft.run_evidence` 时，在 Gateway 的 MCP 配置中增加 `"env": { "WEFT_ALLOW_EVIDENCE_EXEC": "1" }`；默认关闭。
+
 - `weft.submit` 接受 `action: "review"`、`review_mode: "cross_review" | "parallel_review"`、`generator`、`members`、`artifact`、`review_profile`、`evidence` 和 `idempotency_key`。`cross_review` 要求一个与生成方不同的审查者；`parallel_review` 要求两个不同审查者，生成方可作为其中一个（Job 以 `same_tool` / `heterogeneous` 标注关系）。`review_profile` 可选 `code_review` / `security_review`。`evidence` 的 `artifact_digest` 必须等于冻结 diff 摘要（可先用 `weft.digest` 获取）。先把工作提交到 Git，再给 `artifact` 传 `type: "git_diff"`、`base_revision` 和 `target_revision` 的完整 SHA。单条 diff 上限为 512 KiB。
 - `weft.rereview` 对已完成的审查做定向复审：传 `previous_review_id` 和新 `artifact`，其余提交字段与 `weft.submit` 相同；省略 `review_profile` 时继承上一次。上一次审查必须已结束、未取消且至少有一个成功 Job。每个审查者必须为每条旧发现返回 `fixed` / `open` / `uncertain`；`fixed` 需附 `source_reference` 证据。Decision 增加 `prior_resolution` 计数；未解决的旧 critical 仍会触发 `require_review` 或 `block`。
 - `weft.compare_proposals` 比较同一 `base_revision` 下的 2–4 个提案：每个提案传 `proposal_id`、`label` 和 `target_revision`，并共用 requirements、constraints、`review_profile` 与 `members`。每个评估者独立按 criterion 打 1–5 分并给出完整排名；Decision 为 `recommend`（排名一致且无并列）、`require_review`（排名冲突或并列）或 `incomplete`，并携带 `proposal_comparison` 明细。
 - `weft.get` 按 `review_id` 查询 Session 状态、冻结输入、各 Job 的执行历史与结果、聚合、建议性门禁与人工裁决。单 Job 时保留顶层 `attempts` / `result`；多 Job 时使用 `jobs[]`。结果中的 `reviewer_identity` 记录审查工具、实际提供商、模型别名与 `provider_route`（路由地址与模型映射，不含令牌）。
 - `weft.cancel` 按 `review_id` 取消所有未完成 Job。执行中的审查进程在 Worker 的下一次轮询时终止。
-- `weft.digest` 计算 diff 摘要与字节数；`weft.get_capabilities` 列出审查者、审查动作、分析工具、模式、profiles 与证据状态。
+- `weft.digest` 计算 diff 摘要与字节数；`weft.get_capabilities` 列出审查者、审查动作、分析/证据工具、模式、profiles 与证据状态。
 - `weft.submit_resolution` 记录人工裁决，可把指定 finding 标记为 verified；Decision 增加 `human_resolution` 与 `final_decision`。
 - `weft.retry` 对失败/超时 Job 重新排队，保留 Attempt 历史；也可用新的幂等键重新提交。
 - `weft.compare` 比较两个已完成审查的 finding 与决策变化，输出 `persisting` / `new` / `resolved` / `uncertain` / `not_reported`。当 target 是 base 的定向复审时，用旧发现判断区分已修复与未修复；否则未再次报告标为 `not_reported`，不宣称已修复。
 - `weft.stats` 汇总 review/job 状态、决策分布、invalid review rate、human resolution rate、finding 严重度与类型、valid rate、证据状态、原因码和 P50/P95 延迟；支持 `since` 与 `review_profile` 过滤。
+- `weft.run_evidence` 在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 后运行本地命令（argv 数组，不走 shell），返回带冻结 diff 摘要、状态和截断输出的 evidence，供 `weft.submit` 使用；命令在 workspace 内执行，带超时与进程组清理。该工具只应运行可信命令，不提供文件系统沙箱。
+- `weft.upsert_profile` 创建或更新数据库自定义 Criteria profile；内置 `code_review` / `security_review` 不可覆盖，`weft.get_capabilities` 返回内置/自定义 profile、来源与 `schema_version`。
 
-`decision` 为 `advisory`：已验证 critical → `block`（建议），未验证 critical 或 verdict 冲突 → `require_review`，未验证 major → `warn`，minor → `pass_with_notes`，必要审查失败/超时/无效 → `incomplete`。证据 `fail` / `error` 分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`。`decision.aggregation` 保存发现匹配、分歧与 coverage gap；定向复审另含 `decision.aggregation.prior_findings` 与 `decision.prior_resolution`。
+`decision` 为 `advisory`：已验证 critical → `block`（建议），未验证 critical 或 verdict 冲突 → `require_review`，未验证 major → `warn`，minor → `pass_with_notes`，必要审查失败/超时/无效 → `incomplete`。证据 `fail` / `error` 分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`；同一位置的事实冲突候选触发 `FACTUAL_CONFLICT` 并要求人工复核。`decision.aggregation` 保存发现匹配、分歧与 coverage gap；定向复审另含 `decision.aggregation.prior_findings` 与 `decision.prior_resolution`。
 
 同键同请求重放返回原句柄。失败/超时任务可用 `weft.retry` 重新执行，或用新键重新提交。Gateway 断开时 Worker 会继续执行。Worker 崩溃后，确认旧进程组不存在才会重领任务，无法确认时任务会进入失败状态。
 

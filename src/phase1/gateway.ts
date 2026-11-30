@@ -3,10 +3,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { artifactSchema, diffArtifact, rereviewSchema, resolutionSchema, retrySchema, submitSchema } from "./contract.js";
 import { Queue } from "./store.js";
-import { listProfiles } from "../phase2/catalog.js";
 import { compareSchema } from "../phase3/compare.js";
 import { statsSchema } from "../phase3/stats.js";
 import { proposalComparisonSchema } from "../phase3/proposals.js";
+import { evidenceExecutionSchema, runEvidence } from "../phase3/evidence.js";
+import { profileUpsertSchema } from "../phase3/catalog.js";
 
 export async function gateway(workspace: string, state: string) {
   const queue = new Queue(state, workspace);
@@ -52,7 +53,10 @@ export async function gateway(workspace: string, state: string) {
     review_actions: ["review", "rereview", "compare_proposals"],
     review_modes: ["cross_review", "parallel_review"],
     analysis_tools: ["weft.compare", "weft.stats"],
-    profiles: listProfiles(),
+    evidence_tools: ["weft.run_evidence"],
+    profile_tools: ["weft.upsert_profile"],
+    schema_version: queue.schemaVersion(),
+    profiles: queue.listProfiles(),
     evidence_statuses: ["pass", "fail", "error", "skipped"],
   }));
   server.registerTool("weft.submit_resolution", {
@@ -71,6 +75,14 @@ export async function gateway(workspace: string, state: string) {
     description: "Summarize review quality, findings, evidence, and latency across the workspace.",
     inputSchema: statsSchema,
   }, (data) => reply(queue.stats(data)));
+  server.registerTool("weft.run_evidence", {
+    description: "Run an explicitly opted-in local command and return an evidence record.",
+    inputSchema: evidenceExecutionSchema,
+  }, async (data) => reply(await runEvidence(workspace, data)));
+  server.registerTool("weft.upsert_profile", {
+    description: "Create or update a database-backed Criteria Catalog profile.",
+    inputSchema: profileUpsertSchema,
+  }, (data) => reply(queue.upsertProfile(data)));
   server.server.onclose = () => queue.close();
   await server.connect(transport);
   process.stdin.once("end", () => { void server.close(); });

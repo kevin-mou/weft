@@ -55,7 +55,7 @@ export interface FindingRef {
 
 export interface AggregatedFinding {
   type: "CONSENSUS" | "UNILATERAL" | "SEVERITY_CONFLICT";
-  match: "rule_id" | "category_location" | null;
+  match: "rule_id" | "category_location" | "semantic" | null;
   artifact_id: string | null;
   path: string | null;
   start_line: number | null;
@@ -70,6 +70,18 @@ export interface AggregatedFinding {
   suggestion: string;
   evidence: Array<{ type: "source_reference"; reference: string }>;
   refs: FindingRef[];
+}
+
+export interface FactualConflict {
+  artifact_id: string | null;
+  path: string | null;
+  start_line: number | null;
+  end_line: number | null;
+  category: string;
+  rule_id: string | null;
+  similarity: number;
+  refs: [FindingRef, FindingRef];
+  titles: [string, string];
 }
 
 export interface PriorAssessmentView {
@@ -101,6 +113,7 @@ export interface AggregationJobView {
 export interface Aggregation {
   jobs: AggregationJobView[];
   findings: AggregatedFinding[];
+  factual_conflicts: FactualConflict[];
   prior_findings?: PriorFindingSummary[];
   invalid_jobs: string[];
   verdict_conflict: boolean;
@@ -126,13 +139,58 @@ function overlaps(a: StoredFinding, b: StoredFinding): boolean {
   return left.start_line <= right.end_line && right.start_line <= left.end_line;
 }
 
-function matchKind(a: StoredFinding, b: StoredFinding): "rule_id" | "category_location" | null {
-  if (!overlaps(a, b)) return null;
+const STOPWORDS = new Set([
+  "a", "an", "the", "is", "are", "was", "were", "to", "of", "and", "or",
+  "in", "on", "for", "with", "this", "that", "it", "be", "as", "by", "from", "at",
+]);
+
+function tokenize(text: string): Set<string> {
+  const normalized = text.toLowerCase();
+  const tokens = new Set<string>();
+  for (const word of normalized.match(/[a-z0-9]+/g) ?? []) {
+    if (word.length > 1 && !STOPWORDS.has(word)) tokens.add(word);
+  }
+  for (const run of normalized.match(/[一-鿿]+/g) ?? []) {
+    if (run.length === 1) tokens.add(run);
+    else for (let index = 0; index < run.length - 1; index++) tokens.add(run.slice(index, index + 2));
+  }
+  return tokens;
+}
+
+function similarity(a: StoredFinding, b: StoredFinding): number {
+  const left = tokenize(`${a.title} ${a.issue ?? ""}`);
+  const right = tokenize(`${b.title} ${b.issue ?? ""}`);
+  if (left.size === 0 || right.size === 0) return 0;
+  let intersection = 0;
+  for (const token of left) if (right.has(token)) intersection++;
+  return intersection / (left.size + right.size - intersection);
+}
+
+function compatibleClaim(a: StoredFinding, b: StoredFinding): boolean {
+  const leftPath = a.location?.path;
+  const rightPath = b.location?.path;
+  if (leftPath && rightPath && leftPath !== rightPath) return false;
+  if (a.rule_id && b.rule_id && a.rule_id !== b.rule_id) return false;
+  if ((!a.rule_id || !b.rule_id) && a.category !== b.category) return false;
+  return true;
+}
+
+function semanticMatch(a: StoredFinding, b: StoredFinding): boolean {
+  return compatibleClaim(a, b) && similarity(a, b) >= 0.55;
+}
+
+function factualConflict(a: StoredFinding, b: StoredFinding): boolean {
+  return overlaps(a, b) && compatibleClaim(a, b) && similarity(a, b) < 0.2;
+}
+
+function matchKind(a: StoredFinding, b: StoredFinding): "rule_id" | "category_location" | "semantic" | null {
+  if (!overlaps(a, b)) return semanticMatch(a, b) ? "semantic" : null;
+  if (factualConflict(a, b)) return null;
   if (a.rule_id && b.rule_id) return a.rule_id === b.rule_id ? "rule_id" : null;
   return a.category === b.category ? "category_location" : null;
 }
 
-function finalizeGroup(entries: Entry[], match: "rule_id" | "category_location" | null): AggregatedFinding {
+function finalizeGroup(entries: Entry[], match: "rule_id" | "category_location" | "semantic" | null): AggregatedFinding {
   const severities = [...new Set(entries.map((entry) => entry.finding.severity))];
   const jobs = new Set(entries.map((entry) => entry.jobId));
   const severity = severities.reduce((best, current) =>
@@ -203,13 +261,14 @@ export function aggregate(jobs: AggregationJob[], previousFindings: PreviousFind
   });
 
   const findings = [...groups.values()].map((group) => {
-    let match: "rule_id" | "category_location" | null = null;
+    let match: "rule_id" | "category_location" | "semantic" | null = null;
     for (let i = 0; i < group.length; i++) {
       for (let j = i + 1; j < group.length; j++) {
         if (group[i].jobId === group[j].jobId) continue;
         const kind = matchKind(group[i].finding, group[j].finding);
         if (kind === "rule_id") match = "rule_id";
-        else if (kind === "category_location" && !match) match = "category_location";
+        else if (kind === "category_location" && match !== "rule_id") match = "category_location";
+        else if (kind === "semantic" && match === null) match = "semantic";
       }
     }
     return finalizeGroup(group, match);
@@ -221,6 +280,28 @@ export function aggregate(jobs: AggregationJob[], previousFindings: PreviousFind
     checked: [...job.result!.coverage.checked_criteria].sort(),
     inspected: [...job.result!.coverage.inspected_artifacts].sort(),
   }));
+  const factualConflicts: FactualConflict[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    for (let j = i + 1; j < entries.length; j++) {
+      if (entries[i].jobId === entries[j].jobId) continue;
+      if (!factualConflict(entries[i].finding, entries[j].finding)) continue;
+      const left = entries[i].finding.location;
+      factualConflicts.push({
+        artifact_id: left?.artifact_id ?? null,
+        path: left?.path ?? null,
+        start_line: left?.start_line ?? null,
+        end_line: left?.end_line ?? null,
+        category: entries[i].finding.category,
+        rule_id: entries[i].finding.rule_id ?? entries[j].finding.rule_id ?? null,
+        similarity: Number(similarity(entries[i].finding, entries[j].finding).toFixed(3)),
+        refs: [
+          { job_id: entries[i].jobId, reviewer: entries[i].reviewer, finding_id: entries[i].finding.finding_id },
+          { job_id: entries[j].jobId, reviewer: entries[j].reviewer, finding_id: entries[j].finding.finding_id },
+        ],
+        titles: [entries[i].finding.title, entries[j].finding.title],
+      });
+    }
+  }
   const priorSummaries: PriorFindingSummary[] = previousFindings.map((prior) => {
     const assessments: PriorAssessmentView[] = [];
     for (const job of successful) {
@@ -261,6 +342,7 @@ export function aggregate(jobs: AggregationJob[], previousFindings: PreviousFind
       verdict: job.result?.verdict ?? null,
     })),
     findings,
+    factual_conflicts: factualConflicts,
     ...(previousFindings.length > 0 ? { prior_findings: priorSummaries } : {}),
     invalid_jobs: jobs.filter((job) => job.status !== "succeeded" || !job.result).map((job) => job.job_id),
     verdict_conflict: verdicts.has("pass") && verdicts.has("fail"),
