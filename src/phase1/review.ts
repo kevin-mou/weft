@@ -32,7 +32,7 @@ export async function review(options: {
   state: string;
   timeoutMs: number;
   signal: AbortSignal;
-  onStart: (group: number) => void;
+  onStart: (group: number, startedAt?: string) => void;
 }): Promise<ReviewOutcome> {
   if (process.platform !== "darwin") return { status: "failed", reason: "ISOLATION_UNAVAILABLE" };
   const { reviewer, input } = options;
@@ -97,11 +97,15 @@ export async function review(options: {
     try {
       const structured = claude?.json?.structured_output;
       const result = normalizeResult(input, structured ?? JSON.parse(run.output));
+      const providerRoute = claude?.provider;
       return { status: "succeeded", result: {
         ...result, job_status: "succeeded",
         reviewer_identity: {
-          provider: reviewer, executable: bin, version,
+          reviewer,
+          provider: providerRoute ? providerRoute.source : reviewer === "claude" ? "anthropic" : "openai",
+          executable: bin, version,
           model: run.identity.model ?? null, source: run.identity.source,
+          ...(providerRoute ? { provider_route: providerRoute } : {}),
         },
       } };
     } catch {

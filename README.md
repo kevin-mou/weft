@@ -36,7 +36,7 @@ MCP 客户端通过 stdio 启动 Gateway。把下方路径替换为本机绝对�
 ```
 
 - `weft.submit` 接受 `action: "review"`、`review_mode: "cross_review"`、`generator`、单元素 `members`、`artifact` 和 `idempotency_key`。生成方与审查者分别使用 `claude` 和 `codex`。先把工作提交到 Git，再给 `artifact` 传 `type: "git_diff"`、`base_revision` 和 `target_revision` 的完整 SHA。单条 diff 上限为 512 KiB。
-- `weft.get` 按 `review_id` 查询状态、冻结输入、执行历史和结果。
+- `weft.get` 按 `review_id` 查询状态、冻结输入、执行历史和结果。结果中的 `reviewer_identity` 记录审查工具、实际提供商、模型别名与 `provider_route`（路由地址与模型映射，不含令牌）。
 - `weft.cancel` 按 `review_id` 取消任务。执行中的审查进程在 Worker 的下一次轮询时终止。
 
 同键同请求重放返回原句柄。重新运行失败或取消的任务使用新键。Gateway 断开时 Worker 会继续执行。Worker 崩溃后，确认旧进程组不存在才会重领任务，无法确认时任务会进入失败状态。

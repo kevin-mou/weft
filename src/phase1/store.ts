@@ -11,6 +11,7 @@ export interface Attempt {
   worker_id: string;
   started_at: string;
   process_group?: number;
+  process_started_at?: string;
   process_observed_at?: string;
   finished_at?: string;
   status: Status | "interrupted";
@@ -104,10 +105,13 @@ export class Queue {
     let input: ReviewInput;
     try {
       input = freeze(this.workspace, request);
-    } catch {
+    } catch (error) {
       const concurrent = lookup();
       if (concurrent) return replay(concurrent);
-      throw new Error("Could not freeze a non-empty Git diff within the input limit (512 KiB). Check both commit SHAs.");
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        throw new Error("The selected diff exceeds the 512 KiB review input limit");
+      }
+      throw error instanceof Error ? error : new Error(String(error));
     }
     return this.transaction(() => {
       const concurrent = lookup();
@@ -163,12 +167,16 @@ export class Queue {
     });
   }
 
-  recordProcess(id: string, attemptId: string, group: number) {
+  recordProcess(id: string, attemptId: string, group: number, processStartedAt?: string) {
     this.transaction(() => {
       const row = this.row(id);
       if (!row || row.attempt_id !== attemptId) return;
       const attempts: Attempt[] = JSON.parse(row.attempts);
-      Object.assign(attempts.at(-1)!, { process_group: group, process_observed_at: new Date().toISOString() });
+      Object.assign(attempts.at(-1)!, {
+        process_group: group,
+        process_started_at: processStartedAt,
+        process_observed_at: new Date().toISOString(),
+      });
       this.db.prepare("UPDATE reviews SET attempts = ? WHERE review_id = ?").run(JSON.stringify(attempts), id);
     });
   }
@@ -185,12 +193,12 @@ export class Queue {
     });
   }
 
-  recover(groupGone: (group: number) => boolean) {
+  recover(groupGone: (group: number, startedAt?: string) => boolean) {
     this.transaction(() => {
       const rows = this.db.prepare("SELECT * FROM reviews WHERE status = 'running'").all() as unknown as Row[];
       for (const row of rows) {
         const attempt = (JSON.parse(row.attempts) as Attempt[]).at(-1);
-        if (attempt?.process_group && groupGone(attempt.process_group)) {
+        if (attempt?.process_group && groupGone(attempt.process_group, attempt.process_started_at)) {
           this.update(row, "queued", "WORKER_INTERRUPTED");
         } else {
           this.update(row, "failed", "RECOVERY_PROCESS_NOT_CONFIRMED");

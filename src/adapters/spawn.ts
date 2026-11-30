@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -15,7 +15,7 @@ export interface RunProcessOptions {
   stdin?: string;
   signal?: AbortSignal;
   cleanupDir?: string;
-  onStart?: (pgid: number) => void;
+  onStart?: (pgid: number, processStartedAt?: string) => void;
   /** Extra time before the independent watchdog fires after the supervisor deadline. */
   watchdogGraceMs?: number;
   /** After the direct child exits, kill any surviving process-group members. */
@@ -52,6 +52,22 @@ export function groupAlive(pgid: number): boolean {
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/** Reads the group leader's start time so a reused PGID can be told apart. */
+export function processStartTime(pid: number): string | undefined {
+  try {
+    const raw = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: 1000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!raw) return undefined;
+    const parsed = new Date(raw);
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+  } catch {
+    return undefined;
   }
 }
 
@@ -216,9 +232,10 @@ export function runProcess(options: RunProcessOptions): Promise<RunProcessResult
           }
           acknowledgement += data;
           if (acknowledgement === "ready\n") {
+            const processStartedAt = child.pid ? processStartTime(child.pid) : undefined;
             launchGate.end("go\n");
             try {
-              options.onStart?.(child.pid!);
+              options.onStart?.(child.pid!, processStartedAt);
             } catch (error) {
               spawnError = String(error);
               abort();

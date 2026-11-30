@@ -9,6 +9,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { freeze, normalizeResult, submitSchema } from "../src/phase1/contract.js";
 import { Queue, workerLock } from "../src/phase1/store.js";
 import { reviewProfile } from "../src/phase1/review.js";
+import { runProcess } from "../src/adapters/spawn.js";
 
 let temp: string | undefined;
 function fixture() {
@@ -53,8 +54,11 @@ test("recovery, idempotency, frozen input, terminal updates, and exclusive worke
     const old = first.claim("worker-a")!;
     expect(old.input.artifact.content).toContain("+after");
     expect(old.input.artifact.content).not.toContain("not committed");
-    first.recordProcess(old.id, old.attempt, 42);
-    second.recover((group) => group === 42);
+    first.recordProcess(old.id, old.attempt, 42, "2026-01-01T00:00:00.000Z");
+    expect(second.get(old.id).attempts.at(-1)).toMatchObject({
+      process_group: 42, process_started_at: "2026-01-01T00:00:00.000Z",
+    });
+    second.recover((group, startedAt) => group === 42 && startedAt === "2026-01-01T00:00:00.000Z");
     const current = second.claim("worker-b")!;
     expect(current.attempt).not.toBe(old.attempt);
     first.finish(old.id, old.attempt, "succeeded", null, {});
@@ -441,7 +445,6 @@ test("Codex identity accepts recognized metadata and rejects blank or standalone
 
 test("invalid timeout values are rejected before launch", async () => {
   const { workspace } = fixture();
-  const { runProcess } = await import("../src/adapters/spawn.js");
   const marker = path.join(workspace, "started");
   await expect(runProcess({
     command: "/usr/bin/touch", args: [marker], cwd: workspace, env: {}, timeoutMs: 1000.5,
@@ -449,3 +452,63 @@ test("invalid timeout values are rejected before launch", async () => {
   })).rejects.toThrow("Invalid review process timeout");
   expect(existsSync(marker)).toBe(false);
 });
+
+test("guarded launches capture the review process start time", async () => {
+  const { workspace } = fixture();
+  let captured: { group: number; startedAt?: string } | undefined;
+  const result = await runProcess({
+    command: "/bin/sleep",
+    args: ["0.2"],
+    cwd: workspace,
+    env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+    timeoutMs: 5000,
+    onStart: (group, startedAt) => { captured = { group, startedAt }; },
+  });
+  expect(result.exitCode).toBe(0);
+  expect(captured?.group).toBeGreaterThan(1);
+  expect(captured?.startedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+}, 10_000);
+
+test("Claude provider route metadata excludes the token", async () => {
+  const { workspace } = fixture();
+  const settings = path.join(workspace, "settings.json");
+  writeFileSync(settings, JSON.stringify({ env: {
+    ANTHROPIC_BASE_URL: "http://127.0.0.1:9999",
+    ANTHROPIC_AUTH_TOKEN: "secret-token",
+    ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5",
+    ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: "deepseek-flash",
+    ANTHROPIC_UNRELATED: "ignored",
+  }}));
+  const { loadClaudeProviderConfig, providerRoute } = await import("../src/adapters/claude.js");
+  const config = loadClaudeProviderConfig(settings);
+  expect(config).toBeDefined();
+  const route = providerRoute(config!);
+  expect(route).toMatchObject({
+    source: "cc-switch",
+    settings_path: settings,
+    base_url_host: "127.0.0.1:9999",
+    model_map: { ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: "deepseek-flash" },
+  });
+  expect(JSON.stringify(route)).not.toContain("secret-token");
+});
+
+test("invalid revisions preserve the Git error instead of the size limit", () => {
+  const { workspace, state, request } = fixture();
+  const queue = new Queue(state, workspace);
+  try {
+    let message = "";
+    try {
+      queue.submit({
+        ...request,
+        idempotency_key: "bad-revision",
+        artifact: { ...request.artifact, base_revision: "0".repeat(40) },
+      });
+    } catch (error) {
+      message = String(error);
+    }
+    expect(message).toMatch(/fatal|not a valid object/i);
+    expect(message).not.toMatch(/512 KiB/);
+  } finally {
+    queue.close();
+  }
+}, 10_000);

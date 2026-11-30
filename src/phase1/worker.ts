@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { groupAlive } from "../adapters/spawn.js";
+import { groupAlive, processStartTime } from "../adapters/spawn.js";
 import { Queue, workerLock } from "./store.js";
 import { review } from "./review.js";
 
@@ -18,7 +18,12 @@ export async function worker(workspace: string, state: string, timeoutMs: number
   try {
     queue = new Queue(state, workspace);
     const workerId = randomUUID();
-    queue.recover((group) => !groupAlive(group));
+    queue.recover((group, startedAt) => {
+      if (!groupAlive(group)) return true;
+      if (!startedAt) return false;
+      const current = processStartTime(group);
+      return current !== undefined && current !== startedAt;
+    });
     process.stderr.write("Weft Worker ready\n");
     while (!stopping) {
       const job = queue.claim(workerId);
@@ -38,7 +43,7 @@ export async function worker(workspace: string, state: string, timeoutMs: number
       try {
         const outcome = await review({
           ...job, workspace, state, timeoutMs, signal: controller.signal,
-          onStart: (group) => queue!.recordProcess(job.id, job.attempt, group),
+          onStart: (group, startedAt) => queue!.recordProcess(job.id, job.attempt, group, startedAt),
         });
         if (queue.running(job.id, job.attempt)) {
           if (stopping) queue.finish(job.id, job.attempt, "failed", "WORKER_STOPPED");

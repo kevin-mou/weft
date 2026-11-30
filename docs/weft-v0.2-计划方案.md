@@ -230,9 +230,16 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
   ],
   "scope_note": "...",
   "reviewer_identity": {
-    "model": "...",
-    "provider": "...",
-    "source": "exec_metadata | declared_unverified"
+    "reviewer": "claude",
+    "provider": "cc-switch",
+    "model": "claude-sonnet-5",
+    "source": "exec_metadata",
+    "provider_route": {
+      "source": "cc-switch",
+      "settings_path": "~/.claude/settings.json",
+      "base_url_host": "127.0.0.1:15721",
+      "model_map": { "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "deepseek-flash" }
+    }
   }
 }
 ```
@@ -245,7 +252,7 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 - **`verification_status` 由 Server 或人工裁决维护**，模型不得自行宣布已验证。
 - **`coverage` 是模型申报**，Server 只能做机械校验（必审项是否出现、引用文件是否存在、行号是否越界），**不视为「确实审查了」的证明**。门禁不因 Coverage 完整而升级 verdict。
 - **`reviewer_identity.source` 必须显式**：`exec_metadata` 表示从执行元数据获取；`declared_unverified` 表示无法获取、由调用方声明。Phase 0 需实测 `codex exec` / `claude -p` 能否稳定返回模型版本。
-- **代理路由时的身份记录**：经 cc-switch 等 Anthropic 兼容代理路由时，CLI 元数据可能报告模型别名（如 `claude-sonnet-5`），实际路由模型以提供商配置为准；结果需同时记录提供商来源与路由模型映射，但不记录令牌。
+- **代理路由时的身份记录**：经 cc-switch 等 Anthropic 兼容代理路由时，CLI 元数据可能报告模型别名（如 `claude-sonnet-5`），实际路由模型以提供商配置为准；结果同时记录 `reviewer`（审查工具）、`provider`（实际厂商或路由来源）、`provider_route.source`、`base_url_host`、`model_map` 与 `settings_path`，但不记录令牌；无代理路由时省略 `provider_route`。
 - **`rule_id` 允许为 null**，v0.1 模型可能编造；Phase 2 中，null 时聚合降级为 `category + location_overlap` 候选匹配，并标注匹配置信等级。
 
 ---

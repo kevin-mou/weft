@@ -18,6 +18,23 @@ export interface ClaudeProviderConfig {
   modelMap: Record<string, string>;
 }
 
+/** Audit-safe provider summary: route metadata only, never the token. */
+export interface ClaudeProviderRoute {
+  source: "cc-switch";
+  settings_path: string;
+  base_url_host?: string;
+  model_map: Record<string, string>;
+}
+
+export function providerRoute(config: ClaudeProviderConfig): ClaudeProviderRoute {
+  return {
+    source: "cc-switch",
+    settings_path: config.settingsPath,
+    base_url_host: config.baseUrlHost,
+    model_map: config.modelMap,
+  };
+}
+
 /**
  * cc-switch routes Claude Code to a third-party provider by writing ANTHROPIC_*
  * variables into ~/.claude/settings.json. Only that allowlisted subset is
@@ -93,6 +110,7 @@ export interface ClaudeRun {
   output: string;
   json?: Record<string, unknown>;
   identity: AdapterIdentity;
+  provider?: ClaudeProviderRoute;
 }
 
 export function buildClaudeArgs(options: ClaudeRunOptions): string[] {
@@ -147,7 +165,11 @@ export async function runClaude(options: ClaudeRunOptions): Promise<ClaudeRun> {
   }
 
   const output = typeof json?.result === "string" ? (json.result as string) : result.stdout;
-  return { result, output, json, identity: extractIdentity(bin, json) };
+  return {
+    result, output, json,
+    identity: extractIdentity(bin, json),
+    provider: provider ? providerRoute(provider) : undefined,
+  };
 }
 
 function extractIdentity(executable: string, json?: Record<string, unknown>): AdapterIdentity {
