@@ -12,16 +12,21 @@ export interface ReviewJobView {
   attempts: ReviewAttemptView[];
 }
 
+export interface ReviewArtifactSummary {
+  type: string;
+  snapshot_id: string;
+  content_digest: string;
+  base_revision?: string;
+  target_revision?: string;
+}
+
 export interface ReviewRecord {
   review_id: string;
   status: string;
   review_type: string;
   review_profile: string;
   previous_review_id: string | null;
-  artifact: {
-    base_revision: string;
-    target_revision: string;
-  };
+  artifact: ReviewArtifactSummary;
   decision: string | null;
   final_decision: string | null;
   reason_codes: string[];

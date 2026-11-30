@@ -11,6 +11,10 @@ import { decide, type PriorResolutionSummary } from "../phase2/policy.js";
 import { compareSchema, compareReviews } from "../phase3/compare.js";
 import type { ReviewRecord } from "../phase3/record.js";
 import { statsSchema, summarize } from "../phase3/stats.js";
+import {
+  aggregateProposals, decideProposals, freezeProposals, proposalComparisonSchema,
+  type ProposalComparison, type ProposalJobResult,
+} from "../phase3/proposals.js";
 
 type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "timed_out";
 type SessionStatus = JobStatus | "incomplete";
@@ -84,6 +88,7 @@ interface StoredDecision {
   human_resolution?: unknown;
   prior_resolution?: PriorResolutionSummary;
   aggregation?: Aggregation;
+  proposal_comparison?: { invalid_jobs?: string[] };
 }
 
 export function workerLock(state: string): DatabaseSync {
@@ -111,7 +116,10 @@ function validateRequest(request: Pick<Submit, "review_mode" | "generator" | "me
   }
 }
 
-type StoredRequest = Submit | (Omit<Rereview, "review_profile"> & { review_profile: string });
+type StoredRequest =
+  | Submit
+  | (Omit<Rereview, "review_profile"> & { review_profile: string })
+  | ProposalComparison;
 
 export class Queue {
   private readonly db: DatabaseSync;
@@ -230,12 +238,13 @@ export class Queue {
     return this.db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(id) as unknown as JobRow | undefined;
   }
 
-  private relationship(request: Pick<Submit, "generator">, reviewer: string): "same_tool" | "heterogeneous" {
+  private relationship(request: StoredRequest, reviewer: string): "same_tool" | "heterogeneous" | "independent" {
+    if (!("generator" in request)) return "independent";
     return reviewer === request.generator ? "same_tool" : "heterogeneous";
   }
 
   private handle(row: ReviewRow) {
-    const request = JSON.parse(row.request) as Submit;
+    const request = JSON.parse(row.request) as StoredRequest;
     const input = JSON.parse(row.input) as ReviewInput;
     return {
       review_id: row.review_id,
@@ -328,6 +337,12 @@ export class Queue {
     }
     const previousRequest = JSON.parse(previous.request) as StoredRequest;
     const previousInput = JSON.parse(previous.input) as ReviewInput;
+    if (previousInput.review_type === "proposal_comparison") {
+      throw new Error("Proposal comparisons cannot be re-reviewed");
+    }
+    if (!("artifact" in previousRequest) || !("review_mode" in previousRequest)) {
+      throw new Error("Previous review has no reviewable artifact");
+    }
     const reviewProfile = request.review_profile ?? previousInput.review_profile ?? "code_review";
     const normalized = { ...request, review_profile: reviewProfile };
     validateRequest(normalized);
@@ -409,10 +424,33 @@ export class Queue {
     }));
   }
 
+  compareProposals(value: unknown) {
+    const request = proposalComparisonSchema.parse(value);
+    if (new Set(request.members).size !== request.members.length) {
+      throw new Error("Members must be distinct");
+    }
+    const canonical = JSON.stringify(request);
+    const existing = this.replayForKey(request.idempotency_key, canonical);
+    if (existing) return existing;
+    let input: ReviewInput;
+    try {
+      input = freezeProposals(this.workspace, request);
+    } catch (error) {
+      const concurrent = this.replayForKey(request.idempotency_key, canonical);
+      if (concurrent) return concurrent;
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        throw new Error("A proposal diff exceeds the 512 KiB review input limit");
+      }
+      throw error instanceof Error ? error : new Error(String(error));
+    }
+    return this.storeReview(request, canonical, input, request.members, null);
+  }
+
   get(id: string) {
     const row = this.reviewRow(id);
     if (!row) throw new Error("Unknown review ID");
-    const request = JSON.parse(row.request) as Submit;
+    const request = JSON.parse(row.request) as StoredRequest;
+    const input = JSON.parse(row.input) as ReviewInput;
     const jobs = this.jobRows(id).map((job) => ({
       job_id: job.job_id,
       reviewer: job.reviewer,
@@ -427,11 +465,13 @@ export class Queue {
     const single = jobs.length === 1 ? jobs[0] : undefined;
     return {
       ...this.handle(row),
-      generator: request.generator,
-      review_mode: request.review_mode,
+      generator: "generator" in request ? request.generator : null,
+      review_mode: "review_mode" in request ? request.review_mode : null,
       review_profile: request.review_profile ?? "code_review",
-      artifact_revisions: request.artifact,
-      input: JSON.parse(row.input) as ReviewInput,
+      artifact_revisions: "artifact" in request ? request.artifact : null,
+      proposals: input.proposals ?? null,
+      base_revision: input.base_revision ?? null,
+      input,
       jobs,
       attempts: single?.attempts ?? [],
       result: single?.result ?? null,
@@ -447,13 +487,24 @@ export class Queue {
     const request = JSON.parse(row.request) as StoredRequest;
     const input = JSON.parse(row.input) as ReviewInput;
     const decision = row.decision ? JSON.parse(row.decision) as StoredDecision : null;
+    const jobs = this.jobRows(row.review_id);
+    const invalidJobs = decision?.aggregation?.invalid_jobs ??
+      decision?.proposal_comparison?.invalid_jobs ??
+      jobs.filter((job) => ["failed", "timed_out", "cancelled"].includes(job.status)).map((job) => job.job_id);
     return {
       review_id: row.review_id,
       status: row.status,
       review_type: input.review_type ?? "code_review",
       review_profile: input.review_profile ?? "code_review",
       previous_review_id: row.parent_review_id ?? input.previous_review?.review_id ?? null,
-      artifact: request.artifact,
+      artifact: {
+        type: input.artifact.type,
+        snapshot_id: input.artifact.snapshot_id,
+        content_digest: input.artifact.content_digest,
+        ...("artifact" in request
+          ? { base_revision: request.artifact.base_revision, target_revision: request.artifact.target_revision }
+          : input.base_revision ? { base_revision: input.base_revision } : {}),
+      },
       decision: decision?.decision ?? null,
       final_decision: decision?.final_decision ?? null,
       reason_codes: decision?.reason_codes ?? [],
@@ -461,9 +512,9 @@ export class Queue {
       findings: decision?.aggregation?.findings ?? [],
       prior_findings: decision?.aggregation?.prior_findings ?? [],
       prior_resolution: decision?.prior_resolution,
-      invalid_jobs: decision?.aggregation?.invalid_jobs ?? [],
+      invalid_jobs: invalidJobs,
       evidence: input.evidence ?? [],
-      jobs: this.jobRows(row.review_id).map((job) => ({
+      jobs: jobs.map((job) => ({
         status: job.status,
         attempts: JSON.parse(job.attempts) as Attempt[],
       })),
@@ -719,23 +770,36 @@ export class Queue {
     if (status !== "queued" && status !== "running" && status !== "cancelled") {
       const row = this.reviewRow(reviewId)!;
       const input = JSON.parse(row.input) as ReviewInput;
-      const aggregationJobs: AggregationJob[] = jobs.map((job) => ({
-        job_id: job.job_id,
-        reviewer: job.reviewer,
-        status: job.status,
-        result: job.result ? JSON.parse(job.result) as StoredResult : null,
-      }));
-      const aggregation = aggregate(aggregationJobs, input.previous_review?.findings ?? []);
-      const advisory = decide(aggregation, input.evidence ?? []);
-      const record: Record<string, unknown> = {
-        ...advisory,
-        aggregation,
-        final_decision: advisory.decision,
-      };
+      let record: Record<string, unknown>;
+      if (input.review_type === "proposal_comparison") {
+        const proposalJobs = jobs.map((job) => ({
+          job_id: job.job_id,
+          reviewer: job.reviewer,
+          status: job.status,
+          result: job.result ? JSON.parse(job.result) as ProposalJobResult : null,
+        }));
+        const comparison = aggregateProposals(proposalJobs, input);
+        const advisory = decideProposals(comparison);
+        record = { ...advisory, final_decision: advisory.decision };
+      } else {
+        const aggregationJobs: AggregationJob[] = jobs.map((job) => ({
+          job_id: job.job_id,
+          reviewer: job.reviewer,
+          status: job.status,
+          result: job.result ? JSON.parse(job.result) as StoredResult : null,
+        }));
+        const aggregation = aggregate(aggregationJobs, input.previous_review?.findings ?? []);
+        const advisory = decide(aggregation, input.evidence ?? []);
+        record = {
+          ...advisory,
+          aggregation,
+          final_decision: advisory.decision,
+        };
+      }
       const resolution = this.latestResolution(reviewId);
       if (resolution) {
         record.human_resolution = resolution;
-        record.final_decision = resolution.decision ?? advisory.decision;
+        record.final_decision = resolution.decision ?? record.final_decision;
       }
       decision = JSON.stringify(record);
     }

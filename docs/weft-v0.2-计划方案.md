@@ -62,7 +62,7 @@ v0.2 不是对讨论稿 v0.1 的增量补丁，而是按评审意见对基础架
 | **Parallel Review** | 同一 Artifact 快照、同一 Criteria，多审查者独立审查 | 可做共识/分歧分类 |
 | **Proposal Comparison** | 多个独立提案的方案比较 | 不是同一产物的共识，走比较规则，不套用并行聚合 |
 
-v0.1 交付 Cross Review，每次由一个异构模型审查；Phase 2 增加 Parallel Review，两个审查者共享同一冻结输入；Phase 3 增加 Targeted Re-review，对上一次审查的发现做定向复核。Proposal Comparison 随后续用例推进。
+v0.1 交付 Cross Review，每次由一个异构模型审查；Phase 2 增加 Parallel Review，两个审查者共享同一冻结输入；Phase 3 增加 Targeted Re-review、Proposal Comparison、版本对比与质量统计。提案比较不使用 finding 聚合，而是独立评分与排名。
 
 ---
 
@@ -170,7 +170,7 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 }
 ```
 
-提交成功前冻结完整 ReviewInput，包括实际 diff、规则文本及其内容指纹。证据由调用方提交并与 diff 摘要关联；`previous_review` 仅在定向复审时出现，保存上一次审查的 finding、人工裁决摘要与原始 artifact revisions。
+提交成功前冻结完整 ReviewInput，包括实际 diff、规则文本及其内容指纹。证据由调用方提交并与 diff 摘要关联；`previous_review` 仅在定向复审时出现，保存上一次审查的 finding、人工裁决摘要与原始 artifact revisions。提案比较的 ReviewInput 使用 `review_type=proposal_comparison`，额外包含共同 `base_revision` 与 `proposals[]`（每个提案的 `proposal_id`、`label` 与冻结 diff）；顶层 `artifact` 只承载提案集合摘要，内容为空。
 
 ### 5.2 隔离规则
 
@@ -187,6 +187,7 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 |---|---|
 | `weft.submit` | 创建审查会话，冻结输入、profile 与证据（cross / parallel） |
 | `weft.rereview` | 对已完成审查的新 diff 做定向复审，逐条判定旧发现 |
+| `weft.compare_proposals` | 对同一 base 下的多个 Git diff 提案独立评分并排名 |
 | `weft.get` | 获取会话、Job、结果、聚合与决策 |
 | `weft.cancel` | 取消所有未完成 Job |
 | `weft.digest` | 计算冻结 diff 摘要与大小，用于证据关联 |
@@ -201,6 +202,8 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 `weft.rereview` 新增 `previous_review_id`，复用 `review_mode`、`generator`、`members`、`artifact`、`review_profile`、`evidence` 与 `idempotency_key`；省略 `review_profile` 时继承上一次审查。它冻结新 diff 与上一次的 finding 清单，要求每个审查者逐条返回 `fixed` / `open` / `uncertain` 判断，并把未解决的旧发现纳入门禁。上一次审查必须已结束、未取消且至少有一个成功 Job；新 diff 通常以上一次 `target_revision` 为 base。
 
 `weft.compare` 接收两个已完成审查的 `review_id`，输出 finding 级版本差异与决策变化；`weft.stats` 汇总当前 workspace 的质量指标，支持 `since` 与 `review_profile` 过滤。两者只读取已保存的 decision、result 与 Attempt，不新增持久化表。
+
+`weft.compare_proposals` 接受共同 `base_revision`、2–4 个提案（`proposal_id`、`label`、`target_revision`）、共享 requirements / constraints、`members`、`review_profile` 与幂等键。每个提案冻结为独立 Git diff；评估者独立给每条 criterion 打 1–5 分并返回完整排名，结果不复用 finding 聚合。首版不接受提案比较证据。
 
 ```json
 {
@@ -321,6 +324,36 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 - **代理路由时的身份记录**：经 cc-switch 等 Anthropic 兼容代理路由时，CLI 元数据可能报告模型别名（如 `claude-sonnet-5`），实际路由模型以提供商配置为准；结果同时记录 `reviewer`（审查工具）、`provider`（实际厂商或路由来源）、`provider_route.source`、`base_url_host`、`model_map` 与 `settings_path`，但不记录令牌；无代理路由时省略 `provider_route`。
 - **`rule_id` 允许为 null**，v0.1 模型可能编造；Phase 2 中，null 时聚合降级为 `category + location_overlap` 候选匹配，并标注匹配置信等级。
 - **定向复审的旧发现评估**：模型必须为 `previous_review.findings` 中每个 `prior_finding_id` 返回恰好一条 `fixed` / `open` / `uncertain` 判断；`fixed` 必须附至少一条 `source_reference` 证据，否则结果无效。Server 把判断规范化为 `prior_assessments`；同一旧发现在多个 Job 中全部 `fixed` 才算已修复，全部 `open` 才算仍存在，其余（包括审查者分歧）以 `uncertain` / `conflicted` 呈现并进入门禁。
+
+### 7.3 提案比较结果
+
+提案比较的 Job 结果不是 finding 列表，而是每条 criterion 的 1–5 分评分、优缺点与完整排名：
+
+```json
+{
+  "ranking": ["A", "B"],
+  "proposals": [
+    {
+      "proposal_id": "A",
+      "scores": [
+        { "criterion_id": "correctness", "score": 5, "rationale": "..." }
+      ],
+      "strengths": ["..."],
+      "weaknesses": [],
+      "summary": "...",
+      "overall_score": 5,
+      "rank": 1
+    }
+  ],
+  "coverage": {
+    "evaluated_criteria": ["correctness", "regression"],
+    "limitations": []
+  },
+  "summary": "..."
+}
+```
+
+Server 要求排名包含每个提案恰好一次、每个提案恰好一条评估、每条 criterion 恰好一个分数，`coverage.evaluated_criteria` 必须覆盖全部 criterion。聚合按 rank 与 overall score 的均值生成排序；只有所有评估者排名一致且无并列时输出 `recommend`，排名冲突或并列输出 `require_review`，必要 Job 无效输出 `incomplete`。Decision 仍是 advisory，并携带 `proposal_comparison` 明细。
 
 ---
 
@@ -537,13 +570,26 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 可选 `code_review` �
 - 连续定向复审会携带上一轮未修复的旧发现，避免在版本迭代中丢失未解决问题。
 - 默认测试覆盖旧发现固定/仍存在、证据校验、缺失判断、门禁升级与 profile 继承；live 套件继续验证两个真实适配器的常规与并行路径。
 
-**尚未交付（Phase 3 后续）**：提案比较、CI 集成；语义相似度匹配与基准样例扩充继续作为质量改进项。
+**提案比较（2026-11-30）**。新增 `weft.compare_proposals`：
+
+- 2–4 个提案共享同一 `base_revision`，每个提案是独立 target commit 的 Git diff；提交时冻结提案内容、摘要与共同 criteria，不使用 finding 结果。
+- 每个评估者独立为每个提案的每条 criterion 打 1–5 分，返回优缺点、覆盖声明和完整排名；Server 校验提案集合、排名、评估与 criterion 分数均恰好覆盖一次。
+- 聚合按 rank / overall score 均值生成排序；所有评估者排名一致且无并列时输出 `recommend`，排名冲突或并列输出 `require_review`，无效 Job 输出 `incomplete`。Decision 为 advisory，携带 `proposal_comparison` 明细。
+- 默认测试覆盖无分歧推荐、排名冲突、结果校验与 proposal 复审拒绝；live 用例验证两个真实适配器的评分排名链路。
 
 **版本对比与质量统计（2026-11-30）**。新增两个只读分析工具：
 
 - `weft.compare` 对两个已完成审查做 finding 级版本对比，输出 `persisting` / `new` / `resolved` / `uncertain` / `not_reported`，以及严重度、验证状态和决策变化。匹配使用 `rule_id`、路径与行重叠的启发式，不做语义等价判断。当 target 是 base 的定向复审时，使用 `prior_findings` 把「未被再次报告」区分为已修复、仍存在或无法确认；缺少定向复审证据时保守标记为 `not_reported`，不宣称已修复。
 - `weft.stats` 汇总 review / job 状态、决策分布、invalid review rate、human resolution rate、finding 严重度与类型、unilateral / consensus valid rate、证据状态、原因码和 P50/P95 延迟，支持 `since` 与 `review_profile` 过滤。
 - 默认测试覆盖已修复、仍存在、新发现、统计口径、时间与 profile 过滤，以及自比较和未完成审查的拒绝路径。
+
+**CI 检查（2026-11-30）**。新增 `weft check <workspace>`：
+
+- 直接向 workspace 的 SQLite 队列提交一次 code review 并等待终态；要求已有 `weft worker` 运行，检查本身不启动 Worker。
+- `--base` / `--target` 必填；支持 `--mode`、`--generator`、`--members`、`--profile`、`--idempotency-key`、`--timeout-ms` 与 `--json`。默认 `cross_review`、`generator=claude`、`members=codex`，默认幂等键由输入派生。
+- 退出码：`pass` / `pass_with_notes` / `warn` → 0，`block` → 1，`require_review` → 2，`incomplete`、失败或超时 → 3；超时会取消审查。`enforcement_mode` 仍为 advisory，CI 或人类决定是否实际阻断。
+
+Phase 3 计划内功能已交付；语义相似度匹配、基准样例扩充、独立 Attempt 表与证据自动执行仍作为后续质量改进项。
 
 ---
 
@@ -577,10 +623,10 @@ v0.1 用 Phase 0 的两份样例做冒烟验证。双审调研以新增有效发
 | 1 | 共识幻觉（共享偏差） | Verification 独立维度 + 证据锚点 + 基准集 | 已实现；基准集待扩充 |
 | 2 | 审查方空转 | Coverage 机械校验 + ABSTAIN + Invalid Review Rate | 已设计，v0.1 部分实现 |
 | 3 | 白名单不能防自由文本注入 | 文档诚实声明 + 子进程权限限制 | 已知限制 |
-| 4 | Worker 运维复杂度（日志、启动、恢复） | 显式启动独立 Worker + 进程锁 + 重启恢复 | Phase 1 验收 |
+| 4 | Worker 运维复杂度（日志、启动、恢复） | 显式启动独立 Worker + 进程锁 + 重启恢复 | 已完成 |
 | 5 | `reviewer_identity` 不可得 | 显式 `declared_unverified` | Phase 0 实测 |
-| 6 | `rule_id` 模型编造 | 允许 null + 降级匹配 + 置信标注 | 已设计，Phase 2 实现 |
-| 7 | 人类角色弱化 | 门禁 advisory + 分歧优先呈现 + 明确「AI 互审是注意力路由，不是安全保证」 | 已设计，Phase 2 实现 |
+| 6 | `rule_id` 模型编造 | 允许 null + 降级匹配 + 置信标注 | 已实现 |
+| 7 | 人类角色弱化 | 门禁 advisory + 分歧优先呈现 + 明确「AI 互审是注意力路由，不是安全保证」 | 已实现 |
 | 8 | 「Engine」引发 scope 膨胀 | 定位句后紧跟边界声明 | 已设计 |
 | 9 | Codex 适配器隔离缺口（读取、PATH 递归、宿主配置） | 外层 Seatbelt + PATH 净化 + 托管 CODEX_HOME；flags-only 配置不可靠 | Phase 0 实测，已缓解 |
 
@@ -597,4 +643,4 @@ v0.1 用 Phase 0 的两份样例做冒烟验证。双审调研以新增有效发
 
 ## 18. 下一步
 
-Phase 0、Phase 1 与 Phase 2 已完成，Phase 3 已交付定向复审、版本对比与质量统计。下一步根据实际使用反馈评估提案比较与 CI 集成，并继续扩充基准样例。
+Phase 0、Phase 1 与 Phase 2 已完成，Phase 3 已交付定向复审、提案比较、版本对比、质量统计与 CI 检查。下一步继续扩充基准样例，并评估语义相似度匹配与证据自动执行。

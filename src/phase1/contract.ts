@@ -1,16 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { z } from "zod";
-import { criteriaProfile } from "../phase2/catalog.js";
+import { criteriaProfile, type Criterion } from "../phase2/catalog.js";
 
 export const reviewerSchema = z.enum(["claude", "codex"]);
 export type Reviewer = z.infer<typeof reviewerSchema>;
 export const severitySchema = z.enum(["critical", "major", "minor"]);
-const revision = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i).transform((value) => value.toLowerCase());
+export const revisionSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i).transform((value) => value.toLowerCase());
 export const artifactSchema = z.strictObject({
   type: z.literal("git_diff"),
-  base_revision: revision,
-  target_revision: revision,
+  base_revision: revisionSchema,
+  target_revision: revisionSchema,
 });
 export const evidenceSchema = z.strictObject({
   type: z.string().min(1).max(100),
@@ -71,6 +71,35 @@ export interface PreviousReview {
   resolution: { decision: string | null; note: string } | null;
   findings: PreviousFinding[];
 }
+
+export interface ReviewArtifact {
+  type: "git_diff";
+  snapshot_id: string;
+  content_digest: string;
+  content: string;
+}
+
+export interface ProposalArtifact {
+  proposal_id: string;
+  label: string;
+  artifact: ReviewArtifact;
+}
+
+export interface ReviewInput {
+  schema_version: string;
+  review_type: "code_review" | "targeted_review" | "proposal_comparison";
+  review_profile: string;
+  requirements: string[];
+  constraints: string[];
+  artifact: ReviewArtifact;
+  evidence: Evidence[];
+  criteria: Criterion[];
+  criteria_version: string;
+  criteria_digest: string;
+  previous_review?: PreviousReview;
+  proposals?: ProposalArtifact[];
+  base_revision?: string;
+}
 export const resolutionSchema = z.strictObject({
   review_id: z.uuid(),
   decision: z.enum(["pass", "pass_with_notes", "warn", "require_review", "block"]).optional(),
@@ -119,7 +148,7 @@ type FreezeRequest = {
   evidence: Evidence[];
 };
 
-export function freeze(workspace: string, request: FreezeRequest, previous?: PreviousReview) {
+export function freeze(workspace: string, request: FreezeRequest, previous?: PreviousReview): ReviewInput {
   const profile = criteriaProfile(request.review_profile);
   const artifact = diffArtifact(workspace, request.artifact);
   return {
@@ -142,7 +171,6 @@ export function freeze(workspace: string, request: FreezeRequest, previous?: Pre
   };
 }
 
-export type ReviewInput = ReturnType<typeof freeze>;
 const location = z.strictObject({
   path: z.string().min(1),
   start_line: z.number().int().positive().nullable(),
@@ -197,6 +225,9 @@ function patchPath(header: string): string {
 }
 
 export function normalizeResult(input: ReviewInput, output: unknown) {
+  if (input.review_type === "proposal_comparison") {
+    throw new Error("Proposal comparisons require normalizeProposalResult");
+  }
   const targeted = input.review_type === "targeted_review";
   const parsed = targeted ? rereviewResultSchema.parse(output) : resultSchema.parse(output);
   const { prior_findings: rawPriorFindings = [], ...result } = parsed as z.infer<typeof rereviewResultSchema>;

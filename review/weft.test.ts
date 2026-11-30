@@ -1,4 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,8 @@ import { reviewProfile } from "../src/phase1/review.js";
 import { runProcess } from "../src/adapters/spawn.js";
 import { aggregate, type StoredResult } from "../src/phase2/aggregate.js";
 import { decide } from "../src/phase2/policy.js";
+import { normalizeProposalResult } from "../src/phase3/proposals.js";
+import { checkExitCode, parseCheckArgs } from "../src/phase3/ci.js";
 
 let temp: string | undefined;
 function fixture() {
@@ -110,7 +113,7 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
   const capabilities = await client.callTool({ name: "weft.get_capabilities", arguments: {} });
   expect(capabilities.structuredContent).toMatchObject({
     reviewers: ["claude", "codex"],
-    review_actions: ["review", "rereview"],
+    review_actions: ["review", "rereview", "compare_proposals"],
     analysis_tools: ["weft.compare", "weft.stats"],
     review_modes: ["cross_review", "parallel_review"],
   });
@@ -341,6 +344,90 @@ test.skipIf(!process.env.WEFT_LIVE_REVIEW)("live targeted re-review assesses a p
           break;
         }
         if (attempt === 244) throw new Error("Targeted review did not finish");
+        await delay(500);
+      }
+    } finally {
+      await query.close();
+    }
+  } finally {
+    worker.kill("SIGTERM");
+    await closed;
+  }
+}, 250_000);
+
+test.skipIf(!process.env.WEFT_LIVE_REVIEW)("live proposal comparison ranks real adapter assessments", async () => {
+  const { workspace, home, request } = fixture();
+  const git = (...args: string[]) => execFileSync("/usr/bin/git", ["-C", workspace, ...args], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  git("checkout", "-q", request.artifact.base_revision);
+  writeFileSync(path.join(workspace, "example.txt"), "proposal-b\n");
+  git("commit", "-qam", "proposal-b");
+  const proposalB = git("rev-parse", "HEAD");
+  const cli = path.resolve("dist/src/cli.js");
+  const connect = async () => {
+    const client = new Client({ name: "weft-proposals", version: "1.0.0" });
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [cli, "gateway", workspace], env: { ...process.env, HOME: home },
+    }));
+    return client;
+  };
+  const client = await connect();
+  let reviewId: string;
+  try {
+    const response = await client.callTool({ name: "weft.compare_proposals", arguments: {
+      base_revision: request.artifact.base_revision,
+      proposals: [
+        { proposal_id: "A", label: "direct change", target_revision: request.artifact.target_revision },
+        { proposal_id: "B", label: "alternative", target_revision: proposalB },
+      ],
+      requirements: ["Preserve the example file semantics."],
+      constraints: [],
+      members: ["claude", "codex"],
+      idempotency_key: "proposals-live",
+    }});
+    reviewId = (response.structuredContent as { review_id: string }).review_id;
+    expect(response.structuredContent).toMatchObject({ review_type: "proposal_comparison" });
+  } finally {
+    await client.close();
+  }
+
+  const worker = spawn(process.execPath, [cli, "worker", workspace], {
+    env: { ...process.env, HOME: home }, stdio: ["ignore", "ignore", "inherit"],
+  });
+  const closed = new Promise<void>((resolve) => worker.once("close", () => resolve()));
+  try {
+    await delay(1000);
+    const query = await connect();
+    try {
+      for (let attempt = 0; attempt < 245; attempt++) {
+        const { structuredContent } = await query.callTool({ name: "weft.get", arguments: { review_id: reviewId } });
+        const record = structuredContent as {
+          status: string;
+          jobs: Array<{ result?: { ranking?: unknown[]; proposals?: unknown[] } }>;
+          decision?: {
+            decision?: string;
+            proposal_comparison?: {
+              ranking?: unknown[];
+              proposals?: unknown[];
+              invalid_jobs?: unknown[];
+            };
+          };
+        };
+        if (!["queued", "running"].includes(record.status)) {
+          expect(record.status).toBe("succeeded");
+          expect(record.jobs).toHaveLength(2);
+          for (const job of record.jobs) {
+            expect(job.result?.ranking).toHaveLength(2);
+            expect(job.result?.proposals).toHaveLength(2);
+          }
+          expect(record.decision?.decision).toMatch(/^(recommend|require_review)$/);
+          expect(record.decision?.proposal_comparison?.ranking).toHaveLength(2);
+          expect(record.decision?.proposal_comparison?.proposals).toHaveLength(2);
+          expect(record.decision?.proposal_comparison?.invalid_jobs).toEqual([]);
+          break;
+        }
+        if (attempt === 244) throw new Error("Proposal comparison did not finish");
         await delay(500);
       }
     } finally {
@@ -1120,6 +1207,126 @@ test("targeted re-review assesses prior findings and gates unresolved ones", () 
   }
 }, 10_000);
 
+test("proposal comparison ranks independent proposals without consensus aggregation", () => {
+  const { workspace, state, request } = fixture();
+  const git = (...args: string[]) => execFileSync("/usr/bin/git", ["-C", workspace, ...args], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  git("checkout", "-q", request.artifact.base_revision);
+  writeFileSync(path.join(workspace, "example.txt"), "proposal-b\n");
+  git("commit", "-qam", "proposal-b");
+  const proposalB = git("rev-parse", "HEAD");
+  const queue = new Queue(state, workspace);
+  try {
+    const baseRequest = {
+      base_revision: request.artifact.base_revision,
+      proposals: [
+        { proposal_id: "A", label: "after", target_revision: request.artifact.target_revision },
+        { proposal_id: "B", label: "proposal-b", target_revision: proposalB },
+      ],
+      members: ["claude", "codex"],
+      idempotency_key: "proposals",
+    };
+    const submitted = queue.compareProposals(baseRequest);
+    expect(submitted).toMatchObject({ review_type: "proposal_comparison" });
+    expect(submitted.jobs).toHaveLength(2);
+    expect(submitted.jobs.map((job) => job.relationship)).toEqual(["independent", "independent"]);
+    const first = queue.claim("p1")!;
+    const second = queue.claim("p2")!;
+    expect(first.input.proposals).toHaveLength(2);
+    const output = (input: { criteria: Array<{ id: string }> }, order: string[]) => ({
+      ranking: order,
+      proposals: [
+        {
+          proposal_id: "A",
+          scores: input.criteria.map((criterion) => ({
+            criterion_id: criterion.id, score: 5, rationale: "A is stronger",
+          })),
+          strengths: ["clear"], weaknesses: [], summary: "A",
+        },
+        {
+          proposal_id: "B",
+          scores: input.criteria.map((criterion) => ({
+            criterion_id: criterion.id, score: 3, rationale: "B is simpler",
+          })),
+          strengths: [], weaknesses: ["less complete"], summary: "B",
+        },
+      ],
+      coverage: { evaluated_criteria: input.criteria.map((criterion) => criterion.id), limitations: [] },
+      summary: "comparison",
+    });
+    const firstResult = normalizeProposalResult(first.input, output(first.input, ["A", "B"]));
+    const secondResult = normalizeProposalResult(second.input, output(second.input, ["A", "B"]));
+    queue.finish(first.job_id, first.attempt, "succeeded", null, firstResult);
+    queue.finish(second.job_id, second.attempt, "succeeded", null, secondResult);
+
+    const record = queue.get(submitted.review_id);
+    expect(record).toMatchObject({
+      review_type: "proposal_comparison", generator: null, review_mode: null,
+    });
+    const decision = record.decision as {
+      decision: string;
+      recommended_proposal_id: string | null;
+      reason_codes: string[];
+      proposal_comparison: {
+        ranking: string[];
+        proposals: Array<{ proposal_id: string; rank_mean: number; overall_mean: number }>;
+        invalid_jobs: string[];
+      };
+    };
+    expect(decision).toMatchObject({
+      decision: "recommend",
+      recommended_proposal_id: "A",
+      reason_codes: ["UNANIMOUS_RECOMMENDATION"],
+      proposal_comparison: { ranking: ["A", "B"], invalid_jobs: [] },
+    });
+    expect(decision.proposal_comparison.proposals[0]).toMatchObject({
+      proposal_id: "A", rank_mean: 1, overall_mean: 5,
+    });
+    expect(decision.proposal_comparison.proposals[1]).toMatchObject({
+      proposal_id: "B", rank_mean: 2, overall_mean: 3,
+    });
+
+    expect(() => normalizeProposalResult(first.input, {
+      ...output(first.input, ["A", "B"]), ranking: ["A"],
+    })).toThrow(/Ranking/);
+    const missing = output(first.input, ["A", "B"]);
+    missing.proposals = missing.proposals.slice(0, 1);
+    expect(() => normalizeProposalResult(first.input, missing)).toThrow(/Every proposal/);
+    expect(() => normalizeProposalResult(first.input, {
+      ...output(first.input, ["A", "B"]),
+      coverage: { evaluated_criteria: ["correctness"], limitations: [] },
+    })).toThrow(/coverage/);
+    expect(() => queue.rereview({
+      previous_review_id: submitted.review_id,
+      review_mode: request.review_mode,
+      generator: request.generator,
+      members: request.members,
+      artifact: request.artifact,
+      idempotency_key: "rereview-proposal",
+    })).toThrow(/cannot be re-reviewed/);
+
+    const conflict = queue.compareProposals({ ...baseRequest, idempotency_key: "proposals-conflict" });
+    const third = queue.claim("p3")!;
+    const fourth = queue.claim("p4")!;
+    queue.finish(third.job_id, third.attempt, "succeeded", null,
+      normalizeProposalResult(third.input, output(third.input, ["A", "B"])));
+    queue.finish(fourth.job_id, fourth.attempt, "succeeded", null,
+      normalizeProposalResult(fourth.input, output(fourth.input, ["B", "A"])));
+    expect(queue.get(conflict.review_id).decision).toMatchObject({
+      decision: "require_review", recommended_proposal_id: null, reason_codes: ["RANKING_CONFLICT"],
+    });
+
+    const failedReview = queue.compareProposals({ ...baseRequest, idempotency_key: "proposals-failed" });
+    const failedJob = queue.claim("p5")!;
+    queue.finish(failedJob.job_id, failedJob.attempt, "failed", "ADAPTER_EXECUTION_FAILED");
+    expect(queue.stats({}).jobs.invalid).toBe(1);
+    expect(queue.get(failedReview.review_id).status).toBe("queued");
+  } finally {
+    queue.close();
+  }
+}, 10_000);
+
 test("stats summarize decisions, findings, evidence, and latency", () => {
   const { workspace, state, request } = fixture();
   const queue = new Queue(state, workspace);
@@ -1212,6 +1419,94 @@ test("Phase 2 review tables gain the parent review column during migration", asy
     queue.close();
   }
 }, 10_000);
+
+test("CI check parses options and maps advisory decisions to exit codes", () => {
+  const base = "a".repeat(40);
+  const target = "b".repeat(40);
+  const defaults = parseCheckArgs(["--base", base, "--target", target]);
+  expect(defaults).toMatchObject({
+    base_revision: base, target_revision: target,
+    review_mode: "cross_review", generator: "claude", members: ["codex"],
+    review_profile: "code_review", timeout_ms: 600_000, json: false,
+  });
+  expect(defaults.idempotency_key).toMatch(/^ci:[0-9a-f]{32}$/);
+  const parallel = parseCheckArgs([
+    "--base", base, "--target", target, "--mode", "parallel_review",
+    "--generator", "claude", "--members", "claude,codex",
+    "--profile", "security_review", "--timeout-ms", "500", "--json",
+  ]);
+  expect(parallel).toMatchObject({
+    review_mode: "parallel_review", members: ["claude", "codex"],
+    review_profile: "security_review", timeout_ms: 500, json: true,
+  });
+  expect(() => parseCheckArgs(["--base", base])).toThrow("--target is required");
+  expect(() => parseCheckArgs(["--base", base, "--target", target, "--unknown", "x"]))
+    .toThrow(/Unknown check option/);
+  expect(() => parseCheckArgs(["--base", base, "--target", target, "--members", "claude,codex"]))
+    .toThrow(/exactly one member/);
+  expect(() => parseCheckArgs(["--base", base, "--target", target, "--members", "codex,codex"]))
+    .toThrow(/distinct/);
+  expect(checkExitCode({ status: "succeeded", decision: { decision: "pass" } })).toBe(0);
+  expect(checkExitCode({ status: "succeeded", decision: { decision: "warn" } })).toBe(0);
+  expect(checkExitCode({ status: "succeeded", decision: { decision: "block" } })).toBe(1);
+  expect(checkExitCode({ status: "succeeded", decision: { decision: "require_review" } })).toBe(2);
+  expect(checkExitCode({ status: "failed", decision: { decision: "incomplete" } })).toBe(3);
+  expect(checkExitCode({ status: "cancelled", decision: null })).toBe(3);
+  expect(checkExitCode({ status: "succeeded", decision: { decision: "pass", final_decision: "require_review" } }))
+    .toBe(2);
+});
+
+test("CI check replays a completed review and exits by its decision", () => {
+  const { workspace, home, request } = fixture();
+  const state = path.join(home, ".weft", createHash("sha256").update(realpathSync(workspace)).digest("hex"));
+  const queue = new Queue(state, workspace);
+  try {
+    queue.submit({
+      action: "review", review_mode: "cross_review", generator: "claude", members: ["codex"],
+      artifact: request.artifact, review_profile: "code_review", idempotency_key: "ci-completed",
+    });
+    const job = queue.claim("ci")!;
+    const coverage = {
+      checked_criteria: job.input.criteria.map(({ id }) => id),
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    };
+    const result = normalizeResult(job.input, {
+      verdict: "pass", coverage, findings: [], scope_note: "",
+    });
+    queue.finish(job.job_id, job.attempt, "succeeded", null, result);
+  } finally {
+    queue.close();
+  }
+  const cli = path.resolve("dist/src/cli.js");
+  const run = spawnSync(process.execPath, [
+    cli, "check", workspace,
+    "--base", request.artifact.base_revision,
+    "--target", request.artifact.target_revision,
+    "--idempotency-key", "ci-completed", "--json",
+  ], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 20_000 });
+  expect(run.status).toBe(0);
+  expect(JSON.parse(run.stdout)).toMatchObject({
+    status: "succeeded",
+    decision: { decision: "pass", final_decision: "pass" },
+  });
+}, 20_000);
+
+test("CI check cancels at timeout when no worker is running", () => {
+  const { workspace, home, request } = fixture();
+  const cli = path.resolve("dist/src/cli.js");
+  const run = spawnSync(process.execPath, [
+    cli, "check", workspace,
+    "--base", request.artifact.base_revision,
+    "--target", request.artifact.target_revision,
+    "--timeout-ms", "300", "--json",
+  ], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 20_000 });
+  expect(run.status).toBe(3);
+  expect(JSON.parse(run.stdout)).toMatchObject({
+    status: "cancelled", review_type: "code_review",
+  });
+}, 20_000);
 
 test("legacy single-job rows migrate to session/job storage", async () => {
   const { workspace, state, request } = fixture();

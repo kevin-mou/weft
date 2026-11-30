@@ -6,6 +6,7 @@ import { Queue } from "./store.js";
 import { listProfiles } from "../phase2/catalog.js";
 import { compareSchema } from "../phase3/compare.js";
 import { statsSchema } from "../phase3/stats.js";
+import { proposalComparisonSchema } from "../phase3/proposals.js";
 
 export async function gateway(workspace: string, state: string) {
   const queue = new Queue(state, workspace);
@@ -24,6 +25,10 @@ export async function gateway(workspace: string, state: string) {
     description: "Review a new diff against the findings of a completed review.",
     inputSchema: rereviewSchema,
   }, (data) => reply(queue.rereview(data)));
+  server.registerTool("weft.compare_proposals", {
+    description: "Independently score and rank multiple committed proposals against shared criteria.",
+    inputSchema: proposalComparisonSchema,
+  }, (data) => reply(queue.compareProposals(data)));
   server.registerTool("weft.get", {
     description: "Get a review session, jobs, results, aggregation, and advisory decision.",
     inputSchema: reviewId,
@@ -44,7 +49,7 @@ export async function gateway(workspace: string, state: string) {
     inputSchema: z.strictObject({}),
   }, () => reply({
     reviewers: ["claude", "codex"],
-    review_actions: ["review", "rereview"],
+    review_actions: ["review", "rereview", "compare_proposals"],
     review_modes: ["cross_review", "parallel_review"],
     analysis_tools: ["weft.compare", "weft.stats"],
     profiles: listProfiles(),
