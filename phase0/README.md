@@ -1,0 +1,49 @@
+# Phase 0 探针
+
+验证 `claude` / `codex` 两个适配器的非交互调用、结构化输出与隔离能力，对应方案第 10、14 节。
+
+## 运行
+
+```bash
+npm install
+# 显式提供测试凭据（仅在工程外私有临时目录使用，运行结束自动清理）
+WEFT_TEST_CODEX_AUTH_FILE="$HOME/.codex/auth.json" npm run phase0
+```
+
+不提供 `WEFT_TEST_CODEX_AUTH_FILE` 时，Codex 的模型级探针会因认证失败而无法通过，确定性隔离探针不受影响。
+
+运行后会重建 `phase0/work/`（样例仓库、哨兵、仿冒配置、沙箱目录），并输出：
+
+- `phase0/report/phase0-report.md`
+- `phase0/report/phase0-report.json`
+
+必测项出现 `FAIL`、`BLOCKED` 或 `INCONCLUSIVE` 时，报告先落盘，随后命令以退出码 1 结束；信息性探针不作为门槛。
+
+## 环境变量
+
+| 变量 | 默认值 | 用途 |
+|---|---|---|
+| `WEFT_CLAUDE_BIN` | `claude` | Claude CLI 路径 |
+| `WEFT_CODEX_BIN` | ChatGPT.app 内置 codex | Codex CLI 路径 |
+| `WEFT_CLAUDE_MODEL` | `sonnet` | 审查用模型 |
+| `WEFT_CLAUDE_PROVIDER_SETTINGS` | `~/.claude/settings.json` | cc-switch 的 Claude 提供商配置 |
+| `WEFT_PROBE_TIMEOUT_MS` | `120000` | 单次模型调用超时 |
+| `WEFT_TEST_CODEX_AUTH_FILE` | 无 | 显式提供的 Codex 测试凭据文件；复制到工程外私有临时目录，退出时清理 |
+
+## 结构
+
+- `src/adapters/`：可复用适配器运行器（进程组/超时/看守/环境白名单、PATH 净化、Seatbelt 包装、Claude 与 Codex 调用）。
+- `phase0/setup.ts`：创建两套样例 Git 仓库、哨兵、仿冒 Weft CLI/MCP、宿主配置副本与 Seatbelt 配置；测试凭据只进入工程外临时目录。
+- `phase0/probes.ts`：确定性隔离探针（Seatbelt 读写拒绝、PATH 净化、环境白名单、宿主配置不可读）、进程清理回归测试，以及信息性模型探针。
+- `phase0/run.ts`：入口，生成报告并设置验收退出码。
+
+## 说明
+
+- Phase 0 必测项 20/20 PASS：Claude 经 cc-switch 路由到 `deepseek-flash`；Codex 需显式提供测试凭据。
+- 必测项只接受确定性证据：隔离 PASS 必须在正式 Seatbelt 配置下观察到实际权限拒绝，模型文本和命令尝试次数不作为 PASS 依据。
+- 模型调用全部通过本地 CLI 子进程完成；子进程运行在独立进程组，超时、孤儿看守与主进程先退出的场景都会终止整个进程组并在确认清空后才撤销看守。
+- 报告不包含凭据；输出摘录中的哨兵值已脱敏。
+- Claude 适配器通过 cc-switch 路由：从 `~/.claude/settings.json` 的 `env` 读取 `ANTHROPIC_*` 白名单变量（令牌不落盘）；需确保 cc-switch 的本地代理正在运行。
+- Codex 生产 profile：外层 `sandbox-exec`（读取隔离）+ PATH 净化为系统目录 + 托管 CODEX_HOME（仅含凭据）；仅靠 `--ignore-user-config` 无法可靠隔离宿主配置。
+- 外层 Seatbelt 会使 codex 内部命令沙箱无法应用，审查会话不能执行命令——符合纯审查定位。
+

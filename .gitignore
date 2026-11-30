@@ -1,0 +1,5 @@
+node_modules/
+dist/
+phase0/work/
+*.log
+.DS_Store
