@@ -10,6 +10,8 @@ import { freeze, normalizeResult, submitSchema } from "../src/phase1/contract.js
 import { Queue, workerLock } from "../src/phase1/store.js";
 import { reviewProfile } from "../src/phase1/review.js";
 import { runProcess } from "../src/adapters/spawn.js";
+import { aggregate, type StoredResult } from "../src/phase2/aggregate.js";
+import { decide } from "../src/phase2/policy.js";
 
 let temp: string | undefined;
 function fixture() {
@@ -54,17 +56,17 @@ test("recovery, idempotency, frozen input, terminal updates, and exclusive worke
     const old = first.claim("worker-a")!;
     expect(old.input.artifact.content).toContain("+after");
     expect(old.input.artifact.content).not.toContain("not committed");
-    first.recordProcess(old.id, old.attempt, 42, "2026-01-01T00:00:00.000Z");
+    first.recordProcess(old.job_id, old.attempt, 42, "2026-01-01T00:00:00.000Z");
     expect(second.get(old.id).attempts.at(-1)).toMatchObject({
       process_group: 42, process_started_at: "2026-01-01T00:00:00.000Z",
     });
     second.recover((group, startedAt) => group === 42 && startedAt === "2026-01-01T00:00:00.000Z");
     const current = second.claim("worker-b")!;
     expect(current.attempt).not.toBe(old.attempt);
-    first.finish(old.id, old.attempt, "succeeded", null, {});
+    first.finish(old.job_id, old.attempt, "succeeded", null, {});
     expect(second.get(current.id).status).toBe("running");
     second.cancel(current.id);
-    first.finish(current.id, current.attempt, "succeeded", null, {});
+    first.finish(current.job_id, current.attempt, "succeeded", null, {});
     expect(second.get(current.id)).toMatchObject({ status: "cancelled", result: null });
     const missing = first.submit({ ...request, idempotency_key: "missing-process" });
     first.claim("worker-b");
@@ -116,6 +118,16 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
       .toMatchObject({ status: "queued" });
     expect((await reconnect.callTool({ name: "weft.cancel", arguments: args })).structuredContent)
       .toMatchObject({ status: "cancelled" });
+
+    const parallel = await reconnect.callTool({ name: "weft.submit", arguments: {
+      ...request, review_mode: "parallel_review", members: ["claude", "codex"], idempotency_key: "parallel",
+    }});
+    const parallelHandle = parallel.structuredContent as { review_id: string; jobs: unknown[] };
+    expect(parallelHandle.jobs).toHaveLength(2);
+    const parallelRecord = await reconnect.callTool({ name: "weft.get", arguments: { review_id: parallelHandle.review_id } });
+    expect((parallelRecord.structuredContent as { jobs: unknown[] }).jobs).toHaveLength(2);
+    expect((await reconnect.callTool({ name: "weft.cancel", arguments: { review_id: parallelHandle.review_id } })).structuredContent)
+      .toMatchObject({ status: "cancelled" });
   } finally {
     await reconnect.close();
   }
@@ -164,6 +176,60 @@ test.skipIf(!process.env.WEFT_LIVE_REVIEW)("live adapters run both directions af
           if (attempt === 244) throw new Error("Review did not finish");
           await delay(500);
         }
+      }
+    } finally {
+      await query.close();
+    }
+  } finally {
+    worker.kill("SIGTERM");
+    await closed;
+  }
+}, 250_000);
+
+test.skipIf(!process.env.WEFT_LIVE_REVIEW)("parallel review session aggregates real adapter results", async () => {
+  const { workspace, home, request } = fixture();
+  const cli = path.resolve("dist/src/cli.js");
+  const connect = async () => {
+    const client = new Client({ name: "weft-parallel", version: "1.0.0" });
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [cli, "gateway", workspace], env: { ...process.env, HOME: home },
+    }));
+    return client;
+  };
+  const client = await connect();
+  let reviewId: string;
+  try {
+    const response = await client.callTool({ name: "weft.submit", arguments: {
+      ...request, review_mode: "parallel_review", members: ["claude", "codex"], idempotency_key: "parallel-live",
+    }});
+    reviewId = (response.structuredContent as { review_id: string }).review_id;
+    expect((response.structuredContent as { jobs: unknown[] }).jobs).toHaveLength(2);
+  } finally {
+    await client.close();
+  }
+  const worker = spawn(process.execPath, [cli, "worker", workspace], {
+    env: { ...process.env, HOME: home }, stdio: ["ignore", "ignore", "inherit"],
+  });
+  const closed = new Promise<void>((resolve) => worker.once("close", () => resolve()));
+  try {
+    await delay(1000);
+    const query = await connect();
+    try {
+      for (let attempt = 0; attempt < 245; attempt++) {
+        const { structuredContent } = await query.callTool({ name: "weft.get", arguments: { review_id: reviewId } });
+        const record = structuredContent as {
+          status: string; jobs: unknown[];
+          decision?: { enforcement_mode?: string; aggregation?: { jobs?: unknown[] } };
+        };
+        if (!["queued", "running"].includes(record.status)) {
+          expect(record.status).toBe("succeeded");
+          expect(record.jobs).toHaveLength(2);
+          expect(record.decision).toMatchObject({ enforcement_mode: "advisory" });
+          expect(record.decision?.aggregation?.jobs).toHaveLength(2);
+          break;
+        }
+        if (attempt === 244) throw new Error("Parallel review did not finish");
+        await delay(500);
       }
     } finally {
       await query.close();
@@ -508,6 +574,119 @@ test("invalid revisions preserve the Git error instead of the size limit", () =>
     }
     expect(message).toMatch(/fatal|not a valid object/i);
     expect(message).not.toMatch(/512 KiB/);
+  } finally {
+    queue.close();
+  }
+}, 10_000);
+
+test("parallel review aggregates severities and issues an advisory decision", () => {
+  const { workspace, state, request } = fixture();
+  const queue = new Queue(state, workspace);
+  try {
+    const submitted = queue.submit({
+      ...request, review_mode: "parallel_review", members: ["claude", "codex"],
+      idempotency_key: "parallel",
+    });
+    expect(submitted.jobs).toHaveLength(2);
+
+    const first = queue.claim("w1")!;
+    const coverage = {
+      checked_criteria: first.input.criteria.map(({ id }) => id),
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    };
+    const makeFinding = (severity: "critical" | "major") => ({
+      category: "correctness", rule_id: "correctness", severity,
+      location: { path: "example.txt", start_line: 1, end_line: 1 },
+      title: "same defect", issue: "same defect",
+      evidence: [{ type: "source_reference" as const, reference: "example.txt:1" }],
+      confidence: "high" as const, suggestion: "fix",
+    });
+    const firstResult = normalizeResult(first.input, {
+      verdict: "fail", coverage, findings: [makeFinding("critical")], scope_note: "",
+    });
+    queue.finish(first.job_id, first.attempt, "succeeded", null, firstResult);
+
+    const second = queue.claim("w2")!;
+    const secondResult = normalizeResult(second.input, {
+      verdict: "fail", coverage, findings: [makeFinding("major")], scope_note: "",
+    });
+    queue.finish(second.job_id, second.attempt, "succeeded", null, secondResult);
+
+    const record = queue.get(submitted.review_id);
+    expect(record.status).toBe("succeeded");
+    expect(record.jobs).toHaveLength(2);
+    expect(record.jobs.map((job) => job.relationship).sort()).toEqual(["heterogeneous", "same_tool"]);
+    const decision = record.decision as {
+      decision: string; enforcement_mode: string; reason_codes: string[];
+      aggregation: { findings: Array<{ type: string; severity: string; match: string }> };
+    };
+    expect(decision).toMatchObject({
+      decision: "require_review",
+      enforcement_mode: "advisory",
+      reason_codes: ["UNVERIFIED_CRITICAL_FINDING"],
+    });
+    expect(decision.aggregation.findings).toEqual([
+      expect.objectContaining({ type: "SEVERITY_CONFLICT", severity: "critical", match: "rule_id" }),
+    ]);
+  } finally {
+    queue.close();
+  }
+}, 10_000);
+
+test("policy drives pass, verdict conflict, and incomplete decisions", () => {
+  const clean: StoredResult = {
+    verdict: "pass",
+    coverage: {
+      checked_criteria: ["correctness", "regression"],
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    },
+    findings: [],
+  };
+  const cleanReview = aggregate([
+    { job_id: "a", reviewer: "claude", status: "succeeded", result: clean },
+    { job_id: "b", reviewer: "codex", status: "succeeded", result: clean },
+  ]);
+  expect(decide(cleanReview)).toMatchObject({ decision: "pass", reason_codes: ["NO_FINDINGS"] });
+
+  const conflict = aggregate([
+    { job_id: "a", reviewer: "claude", status: "succeeded", result: clean },
+    { job_id: "b", reviewer: "codex", status: "succeeded", result: { ...clean, verdict: "fail" } },
+  ]);
+  expect(decide(conflict)).toMatchObject({ decision: "require_review", reason_codes: ["VERDICT_CONFLICT"] });
+
+  const invalid = aggregate([{ job_id: "a", reviewer: "claude", status: "failed", result: null }]);
+  expect(decide(invalid)).toMatchObject({ decision: "incomplete", reason_codes: ["INVALID_REVIEW"] });
+});
+
+test("legacy single-job rows migrate to session/job storage", async () => {
+  const { workspace, state, request } = fixture();
+  mkdirSync(state, { recursive: true });
+  const { DatabaseSync } = await import("node:sqlite");
+  const input = freeze(workspace, request);
+  const db = new DatabaseSync(path.join(state, "queue.sqlite"));
+  db.exec(`CREATE TABLE reviews (
+    review_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, key TEXT NOT NULL UNIQUE,
+    request TEXT NOT NULL, input TEXT NOT NULL, attempts TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL, attempt_id TEXT, result TEXT, reason TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  )`);
+  const now = new Date().toISOString();
+  db.prepare(`INSERT INTO reviews
+    (review_id, job_id, key, request, input, attempts, status, attempt_id, result, reason, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, '[]', 'queued', NULL, NULL, NULL, ?, ?)`)
+    .run("rev_legacy", "job_legacy", request.idempotency_key, JSON.stringify(request), JSON.stringify(input), now, now);
+  db.close();
+
+  const queue = new Queue(state, workspace);
+  try {
+    const record = queue.get("rev_legacy");
+    expect(record.status).toBe("queued");
+    expect(record.jobs).toHaveLength(1);
+    expect(record.jobs[0]).toMatchObject({ job_id: "job_legacy", reviewer: "codex", job_status: "queued" });
   } finally {
     queue.close();
   }

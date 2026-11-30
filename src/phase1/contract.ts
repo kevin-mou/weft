@@ -7,9 +7,9 @@ export type Reviewer = z.infer<typeof reviewerSchema>;
 const revision = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i).transform((value) => value.toLowerCase());
 export const submitSchema = z.strictObject({
   action: z.literal("review"),
-  review_mode: z.literal("cross_review"),
+  review_mode: z.enum(["cross_review", "parallel_review"]),
   generator: reviewerSchema,
-  members: z.tuple([reviewerSchema]),
+  members: z.array(reviewerSchema).min(1).max(2),
   artifact: z.strictObject({
     type: z.literal("git_diff"),
     base_revision: revision,

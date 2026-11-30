@@ -91,7 +91,7 @@ v0.1 交付 Cross Review，每次由一个异构模型审查。Parallel Review �
 | Review Result | 保存通过校验的审查结论和发现 |
 | Decision（Phase 2） | 引用原始结果，记录聚合和裁决 |
 
-Job 状态为 `queued → running → succeeded | failed | cancelled | timed_out`。排队任务可直接取消。Worker 重启时，按第 4 节检查中断的 `running` 任务，确认旧执行已结束后重新排队，下次领取创建新 Attempt。首版每个 Session 对应一个 Job，`get` 返回该 Job 的状态。
+Job 状态为 `queued → running → succeeded | failed | cancelled | timed_out`。排队任务可直接取消。Worker 重启时，按第 4 节检查中断的 `running` 任务，确认旧执行已结束后重新排队，下次领取创建新 Attempt。cross_review 每个 Session 对应一个 Job；parallel_review 每个 Session 按 `members` 建立多个 Job，`get` 返回 Session 状态与各 Job 明细。
 
 `verdict` 为 `pass | fail | inconclusive | abstain`，描述审查结论。有效的 `inconclusive` 或 `abstain` 可以随 `succeeded` 返回。
 
@@ -280,7 +280,7 @@ Phase 2 聚合匹配键：`artifact_id + rule_id/category + location_overlap`。
 | `COVERAGE_GAP` | 双方审查范围不同 |
 | `INVALID_REVIEW` | 空审查或无效结果 |
 
-**聚合器不修改原始 Result**，只产生独立聚合记录，保存原始 finding 引用关系。
+**聚合器不修改原始 Result**，只产生独立聚合记录，保存原始 finding 引用关系。Phase 2 首批实现已落地候选匹配、`CONSENSUS` / `UNILATERAL` / `SEVERITY_CONFLICT`、verdict 冲突、coverage gap 与无效 Job；语义相似度与 `FACTUAL_CONFLICT` 待后续。
 
 ---
 
@@ -324,7 +324,7 @@ Phase 2 聚合匹配键：`artifact_id + rule_id/category + location_overlap`。
 }
 ```
 
-**门禁建议与执行模式分离**，未来接入 CI/CD 只调整 enforcement_mode 与外部执行方，不改结果结构。首次交付门禁时，`block` 表示建议。
+**门禁建议与执行模式分离**，未来接入 CI/CD 只调整 enforcement_mode 与外部执行方，不改结果结构。首次交付门禁时，`block` 表示建议。Phase 2 首批实现已输出 `decision`、`reason_codes` 与聚合结果；`verified` 维度等待人工裁决工具。
 
 ---
 
@@ -383,9 +383,7 @@ v0.1 随应用提供一份静态代码审查规则。提交时把实际使用的
 
 ## 13. 数据模型
 
-使用 SQLite 保存冻结输入和结果。首版每次审查对应一条任务记录，包含 review ID、job ID、幂等键及规范化请求、冻结输入 JSON、状态、当前 Attempt ID、Attempt 历史（含子进程组 ID、进程启动时间与 Worker 实例标识）和结果 JSON。finding 随结果保存。保存生成方声明、审查者身份来源及关键时间戳。提交时冻结输入，执行状态和结果按第 4 节的事务约束更新。
-
-并行审查有独立 Job 生命周期后，再拆分 Session 和 Job 的存储。独立查询或人工裁决出现后，再增加对应记录。
+使用 SQLite 保存冻结输入、Session 与 Job 两层。`reviews` 保存 review ID、幂等键及规范化请求、冻结输入 JSON、Session 状态（`queued` / `running` / Job 终态；混合终态为 `incomplete`）、聚合与 advisory 决策 JSON、时间戳；`jobs` 保存 job ID、review ID、审查者、Job 状态、当前 Attempt ID、Attempt 历史（含子进程组 ID、进程启动时间与 Worker 实例标识）、结果 JSON、失败原因与时间戳。finding 随 Job 结果保存；`reviewer_identity` 记录审查工具、提供商、模型与路由元数据。提交时冻结输入；Job 完成、取消、超时与恢复按第 4 节的事务约束更新；所有 Job 进入终态后生成聚合与决策。旧版单表数据库在 Gateway/Worker 启动时迁移为 Session/Job 两表。首版 Attempt 历史仍存于 Job JSON，独立 Attempt 表、证据记录与人工裁决记录随后续迭代增加。
 
 ---
 
@@ -444,6 +442,16 @@ v0.1 随应用提供一份静态代码审查规则。提交时把实际使用的
 | Worker 启动与看守，diff `829a46d699e04…` | Codex 发现启动事件无法证明看守已就绪，以及底层超时参数缺少校验。Claude Code 在 90 秒时超时，本案例无法比较新增发现和严重程度。 | 等看守确认计时器已启动再开闸。守护期限从 Worker 启动尝试起算，底层拒绝无效的超时参数。 |
 
 实际对照触发了 v0.1 修复。成功配对的身份案例中，第二个审查者没有新增独立缺陷，严重程度差异未影响处理。并行审查与聚合维持按需求推进。
+
+**首批实现（2026-11-30）**。在 v0.1 Worker 基础上交付 Phase 2 核心：
+
+- `parallel_review`：两个不同审查者共享同一冻结输入；生成方可作为其中一个审查者，Job 以 `same_tool` / `heterogeneous` 标注关系。
+- Session/Job 两层存储与旧库自动迁移；Session 状态在 Job 全部终态后汇总，混合终态为 `incomplete`。
+- 保守候选匹配：优先 `rule_id + artifact + location overlap`，`rule_id` 缺失时降级为 `category + location overlap`；输出 `CONSENSUS` / `UNILATERAL` / `SEVERITY_CONFLICT`，并计算 verdict 冲突、coverage gap 与无效 Job。
+- 建议性门禁：已验证 critical → `block`（建议），未验证 critical 或 verdict 冲突 → `require_review`，未验证 major → `warn`，minor → `pass_with_notes`，必要审查失败/超时/无效或结论 inconclusive → `incomplete`；`enforcement_mode` 固定 `advisory`，Decision 中携带聚合结果。
+- 默认测试覆盖并行聚合、门禁分支、旧库迁移与 MCP 并行提交；live 用例验证两个真实适配器的并行会话。
+
+**尚未交付（Phase 2 后续）**：证据关联、人工裁决与手动重试工具、Criteria Catalog 运行时、语义相似度匹配与 `FACTUAL_CONFLICT` 分类、基准样例扩充。`verified` 维度已读取 `verification_status`，但在人工裁决工具落地前默认保持 `unverified`。
 
 ### Phase 3 — 高级协作
 

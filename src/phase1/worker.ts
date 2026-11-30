@@ -35,7 +35,7 @@ export async function worker(workspace: string, state: string, timeoutMs: number
       active = controller;
       const monitor = setInterval(() => {
         try {
-          if (!queue!.running(job.id, job.attempt)) controller.abort();
+          if (!queue!.running(job.job_id, job.attempt)) controller.abort();
         } catch {
           controller.abort();
         }
@@ -43,21 +43,21 @@ export async function worker(workspace: string, state: string, timeoutMs: number
       try {
         const outcome = await review({
           ...job, workspace, state, timeoutMs, signal: controller.signal,
-          onStart: (group, startedAt) => queue!.recordProcess(job.id, job.attempt, group, startedAt),
+          onStart: (group, startedAt) => queue!.recordProcess(job.job_id, job.attempt, group, startedAt),
         });
-        if (queue.running(job.id, job.attempt)) {
-          if (stopping) queue.finish(job.id, job.attempt, "failed", "WORKER_STOPPED");
-          else if (outcome.status === "succeeded") queue.finish(job.id, job.attempt, "succeeded", null, outcome.result);
-          else queue.finish(job.id, job.attempt, outcome.status, outcome.reason);
+        if (queue.running(job.job_id, job.attempt)) {
+          if (stopping) queue.finish(job.job_id, job.attempt, "failed", "WORKER_STOPPED");
+          else if (outcome.status === "succeeded") queue.finish(job.job_id, job.attempt, "succeeded", null, outcome.result);
+          else queue.finish(job.job_id, job.attempt, outcome.status, outcome.reason);
         }
       } catch {
-        queue.finish(job.id, job.attempt, "failed", "ADAPTER_SETUP_FAILED");
+        queue.finish(job.job_id, job.attempt, "failed", "ADAPTER_SETUP_FAILED");
       } finally {
         clearInterval(monitor);
         active = undefined;
       }
-      const completed = queue.get(job.id);
-      process.stderr.write(`${job.id} ${completed.status}${completed.reason ? " " + completed.reason : ""}\n`);
+      const completed = queue.get(job.id).jobs.find((item) => item.job_id === job.job_id);
+      process.stderr.write(`${job.job_id} ${completed?.job_status ?? "unknown"}${completed?.reason ? " " + completed.reason : ""}\n`);
     }
   } finally {
     process.off("SIGINT", stop);
