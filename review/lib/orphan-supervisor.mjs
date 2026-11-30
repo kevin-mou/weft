@@ -12,7 +12,7 @@ if (!watchdogScript || !deadlineArg) {
 const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
 child.unref();
 
-const watchdog = spawn(process.execPath, [watchdogScript, String(child.pid), deadlineArg], {
+const watchdog = spawn(process.execPath, [watchdogScript, String(child.pid), deadlineArg, String(process.pid)], {
   detached: true,
   stdio: "ignore",
 });

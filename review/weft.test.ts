@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, test } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { freeze, normalizeResult, submitSchema } from "../src/phase1/contract.js";
+import { diffArtifact, freeze, normalizeResult, submitSchema } from "../src/phase1/contract.js";
 import { Queue, workerLock } from "../src/phase1/store.js";
 import { reviewProfile } from "../src/phase1/review.js";
 import { runProcess } from "../src/adapters/spawn.js";
@@ -107,6 +107,14 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
     return client;
   };
   const client = await connect();
+  const capabilities = await client.callTool({ name: "weft.get_capabilities", arguments: {} });
+  expect(capabilities.structuredContent).toMatchObject({
+    reviewers: ["claude", "codex"],
+    review_modes: ["cross_review", "parallel_review"],
+  });
+  expect((capabilities.structuredContent as { profiles: unknown[] }).profiles).toHaveLength(2);
+  const digest = await client.callTool({ name: "weft.digest", arguments: { artifact: request.artifact } });
+  expect((digest.structuredContent as { content_digest: string }).content_digest).toMatch(/^sha256:[0-9a-f]{64}$/);
   const submitted = await client.callTool({ name: "weft.submit", arguments: request })
     .finally(() => client.close());
   const handle = submitted.structuredContent as { review_id: string };
@@ -651,6 +659,17 @@ test("policy drives pass, verdict conflict, and incomplete decisions", () => {
     { job_id: "b", reviewer: "codex", status: "succeeded", result: clean },
   ]);
   expect(decide(cleanReview)).toMatchObject({ decision: "pass", reason_codes: ["NO_FINDINGS"] });
+  const evidence = (status: "pass" | "fail" | "error") => [{
+    type: "type_check", status, tool: "tsc", version: "1.0",
+    artifact_digest: "sha256:" + "0".repeat(64), executed_at: new Date().toISOString(),
+  }];
+  expect(decide(cleanReview, evidence("pass"))).toMatchObject({ decision: "pass" });
+  expect(decide(cleanReview, evidence("fail"))).toMatchObject({
+    decision: "require_review", reason_codes: expect.arrayContaining(["EVIDENCE_FAILED"]),
+  });
+  expect(decide(cleanReview, evidence("error"))).toMatchObject({
+    decision: "incomplete", reason_codes: expect.arrayContaining(["EVIDENCE_ERROR"]),
+  });
 
   const conflict = aggregate([
     { job_id: "a", reviewer: "claude", status: "succeeded", result: clean },
@@ -661,6 +680,117 @@ test("policy drives pass, verdict conflict, and incomplete decisions", () => {
   const invalid = aggregate([{ job_id: "a", reviewer: "claude", status: "failed", result: null }]);
   expect(decide(invalid)).toMatchObject({ decision: "incomplete", reason_codes: ["INVALID_REVIEW"] });
 });
+
+test("evidence and profiles are validated and influence the advisory decision", () => {
+  const { workspace, state, request } = fixture();
+  const now = new Date().toISOString();
+  const digest = diffArtifact(workspace, request.artifact).content_digest;
+  const queue = new Queue(state, workspace);
+  try {
+    const handle = queue.submit({
+      ...request, review_profile: "security_review", idempotency_key: "evidence",
+      evidence: [{
+        type: "type_check", status: "fail", tool: "tsc", version: "1.0",
+        artifact_digest: digest, executed_at: now,
+      }],
+    });
+    const claimed = queue.claim("w1")!;
+    expect(claimed.input.criteria.map(({ id }) => id)).toContain("SEC.INPUT_VALIDATION");
+    const coverage = {
+      checked_criteria: claimed.input.criteria.map(({ id }) => id),
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    };
+    const result = normalizeResult(claimed.input, {
+      verdict: "pass", coverage, findings: [], scope_note: "",
+    });
+    queue.finish(claimed.job_id, claimed.attempt, "succeeded", null, result);
+    const decision = queue.get(handle.review_id).decision as {
+      decision: string; reason_codes: string[]; evidence?: { failed: string[] };
+    };
+    expect(decision).toMatchObject({ decision: "require_review" });
+    expect(decision.reason_codes).toContain("EVIDENCE_FAILED");
+    expect(decision.evidence?.failed).toEqual(["type_check"]);
+
+    let mismatch = "";
+    try {
+      queue.submit({
+        ...request, idempotency_key: "evidence-mismatch",
+        evidence: [{
+          type: "type_check", status: "pass", tool: "tsc", version: "1.0",
+          artifact_digest: "sha256:" + "1".repeat(64), executed_at: now,
+        }],
+      });
+    } catch (error) {
+      mismatch = String(error);
+    }
+    expect(mismatch).toMatch(/artifact_digest/);
+    expect(() => queue.submit({ ...request, review_profile: "unknown", idempotency_key: "profile" }))
+      .toThrow(/Unknown review profile/);
+  } finally {
+    queue.close();
+  }
+}, 10_000);
+
+test("human resolution verifies findings and retry requeues failed jobs", () => {
+  const { workspace, state, request } = fixture();
+  const queue = new Queue(state, workspace);
+  try {
+    const resolvedHandle = queue.submit({ ...request, idempotency_key: "resolve" });
+    const claimed = queue.claim("w1")!;
+    const coverage = {
+      checked_criteria: claimed.input.criteria.map(({ id }) => id),
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    };
+    const result = normalizeResult(claimed.input, {
+      verdict: "fail", coverage, scope_note: "",
+      findings: [{
+        category: "correctness", rule_id: "correctness", severity: "critical",
+        location: { path: "example.txt", start_line: 1, end_line: 1 },
+        title: "defect", issue: "defect",
+        evidence: [{ type: "source_reference" as const, reference: "example.txt:1" }],
+        confidence: "high" as const, suggestion: "fix",
+      }],
+    }) as { findings: Array<{ finding_id: string }> };
+    queue.finish(claimed.job_id, claimed.attempt, "succeeded", null, result);
+    const findingId = result.findings[0].finding_id;
+    const resolved = queue.resolve({
+      review_id: resolvedHandle.review_id,
+      decision: "require_review",
+      note: "confirmed by human",
+      verified_findings: [{ job_id: claimed.job_id, finding_id: findingId }],
+    });
+    expect(resolved.decision).toMatchObject({ final_decision: "require_review" });
+    expect(resolved.resolution).toMatchObject({ decision: "require_review", note: "confirmed by human" });
+    expect((resolved.jobs[0].result as { findings: Array<{ verification_status: string }> })
+      .findings[0].verification_status).toBe("verified");
+
+    const retryHandle = queue.submit({ ...request, idempotency_key: "retry" });
+    const failedJob = queue.claim("w2")!;
+    queue.finish(failedJob.job_id, failedJob.attempt, "failed", "ADAPTER_EXECUTION_FAILED");
+    expect(queue.get(retryHandle.review_id).status).toBe("failed");
+    expect(queue.retry({ review_id: retryHandle.review_id }).status).toBe("queued");
+    const retried = queue.claim("w3")!;
+    const retryCoverage = {
+      checked_criteria: retried.input.criteria.map(({ id }) => id),
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    };
+    const retryResult = normalizeResult(retried.input, {
+      verdict: "pass", coverage: retryCoverage, findings: [], scope_note: "",
+    });
+    queue.finish(retried.job_id, retried.attempt, "succeeded", null, retryResult);
+    expect(queue.get(retryHandle.review_id).status).toBe("succeeded");
+    expect(queue.get(retryHandle.review_id).attempts.map(({ status }) => status))
+      .toEqual(["failed", "succeeded"]);
+  } finally {
+    queue.close();
+  }
+}, 10_000);
 
 test("legacy single-job rows migrate to session/job storage", async () => {
   const { workspace, state, request } = fixture();

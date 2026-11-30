@@ -1,30 +1,55 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { z } from "zod";
+import { criteriaProfile } from "../phase2/catalog.js";
 
 export const reviewerSchema = z.enum(["claude", "codex"]);
 export type Reviewer = z.infer<typeof reviewerSchema>;
 const revision = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i).transform((value) => value.toLowerCase());
+export const artifactSchema = z.strictObject({
+  type: z.literal("git_diff"),
+  base_revision: revision,
+  target_revision: revision,
+});
+export const evidenceSchema = z.strictObject({
+  type: z.string().min(1).max(100),
+  status: z.enum(["pass", "fail", "error", "skipped"]),
+  tool: z.string().min(1).max(200),
+  version: z.string().max(200).default("unknown"),
+  artifact_digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  executed_at: z.string().min(1).max(100),
+  details: z.string().max(4000).optional(),
+});
+export type Evidence = z.infer<typeof evidenceSchema>;
 export const submitSchema = z.strictObject({
   action: z.literal("review"),
   review_mode: z.enum(["cross_review", "parallel_review"]),
   generator: reviewerSchema,
   members: z.array(reviewerSchema).min(1).max(2),
-  artifact: z.strictObject({
-    type: z.literal("git_diff"),
-    base_revision: revision,
-    target_revision: revision,
-  }),
+  artifact: artifactSchema,
+  review_profile: z.string().min(1).max(100).default("code_review"),
   requirements: z.array(z.string().max(4000)).max(20).default([]),
   constraints: z.array(z.string().max(4000)).max(20).default([]),
+  evidence: z.array(evidenceSchema).max(20).default([]),
   idempotency_key: z.string().min(1).max(200),
 });
+export const resolutionSchema = z.strictObject({
+  review_id: z.uuid(),
+  decision: z.enum(["pass", "pass_with_notes", "warn", "require_review", "block"]).optional(),
+  note: z.string().max(4000).default(""),
+  verified_findings: z.array(z.strictObject({
+    job_id: z.uuid(),
+    finding_id: z.string().min(1).max(100),
+  })).max(100).default([]),
+});
+export const retrySchema = z.strictObject({
+  review_id: z.uuid(),
+  job_id: z.uuid().optional(),
+});
+export type Resolution = z.infer<typeof resolutionSchema>;
+export type Retry = z.infer<typeof retrySchema>;
 
 export type Submit = z.infer<typeof submitSchema>;
-const criteria = [
-  { id: "correctness", text: "核对变更是否满足需求，并检查边界条件和错误处理。" },
-  { id: "regression", text: "识别有 diff 证据支持的行为回归及其影响。" },
-];
 const digest = (text: string) => "sha256:" + createHash("sha256").update(text).digest("hex");
 
 function git(workspace: string, args: string[], maxBuffer = 512 * 1024): string {
@@ -34,8 +59,8 @@ function git(workspace: string, args: string[], maxBuffer = 512 * 1024): string 
   });
 }
 
-export function freeze(workspace: string, request: Submit) {
-  const { base_revision: base, target_revision: target } = request.artifact;
+export function diffArtifact(workspace: string, artifact: Submit["artifact"]) {
+  const { base_revision: base, target_revision: target } = artifact;
   for (const sha of [base, target]) {
     if (git(workspace, ["cat-file", "-t", sha]).trim() !== "commit") {
       throw new Error("base_revision and target_revision must identify commits");
@@ -46,16 +71,28 @@ export function freeze(workspace: string, request: Submit) {
     "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U3", base, target, "--",
   ]);
   if (!content.trim()) throw new Error("The selected commits have no diff");
+  return { content, content_digest: digest(content) };
+}
+
+export function freeze(workspace: string, request: Submit) {
+  const profile = criteriaProfile(request.review_profile);
+  const artifact = diffArtifact(workspace, request.artifact);
   return {
     schema_version: "1.0",
     review_type: "code_review",
+    review_profile: request.review_profile,
     requirements: request.requirements,
     constraints: request.constraints,
-    artifact: { type: "git_diff", snapshot_id: randomUUID(), content_digest: digest(content), content },
-    evidence: [],
-    criteria,
-    criteria_version: "weft-code-review-v1",
-    criteria_digest: digest(JSON.stringify(criteria)),
+    artifact: {
+      type: "git_diff",
+      snapshot_id: randomUUID(),
+      content_digest: artifact.content_digest,
+      content: artifact.content,
+    },
+    evidence: request.evidence,
+    criteria: profile.criteria,
+    criteria_version: profile.version,
+    criteria_digest: digest(JSON.stringify(profile.criteria)),
   };
 }
 

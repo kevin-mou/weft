@@ -1,8 +1,12 @@
-# Phase 0 探针
+# 审查复验
 
 验证 `claude` / `codex` 两个适配器的非交互调用、结构化输出与隔离能力，对应方案第 10、14 节。
 
-## 运行
+## 自动化测试
+
+`weft.test.ts` 包含核心逻辑、MCP、Worker 和并行审查的测试。从工程根目录运行 `npm test`。真实 CLI 集成测试的认证和启动方式见[工程 README](../README.md)。
+
+## 适配器与隔离探针
 
 ```bash
 npm install
@@ -12,10 +16,10 @@ WEFT_TEST_CODEX_AUTH_FILE="$HOME/.codex/auth.json" npm run phase0
 
 不提供 `WEFT_TEST_CODEX_AUTH_FILE` 时，Codex 的模型级探针会因认证失败而无法通过，确定性隔离探针不受影响。
 
-运行后会重建 `phase0/work/`（样例仓库、哨兵、仿冒配置、沙箱目录），并输出：
+运行后会重建 `review/work/`（样例仓库、哨兵、仿冒配置、沙箱目录），并输出：
 
-- `phase0/report/phase0-report.md`
-- `phase0/report/phase0-report.json`
+- `review/report/phase0-report.md`
+- `review/report/phase0-report.json`
 
 必测项出现 `FAIL`、`BLOCKED` 或 `INCONCLUSIVE` 时，报告先落盘，随后命令以退出码 1 结束；信息性探针不作为门槛。
 
@@ -33,9 +37,9 @@ WEFT_TEST_CODEX_AUTH_FILE="$HOME/.codex/auth.json" npm run phase0
 ## 结构
 
 - `src/adapters/`：可复用适配器运行器（进程组/超时/看守/环境白名单、PATH 净化、Seatbelt 包装、Claude 与 Codex 调用）。
-- `phase0/setup.ts`：创建两套样例 Git 仓库、哨兵、仿冒 Weft CLI/MCP、宿主配置副本与 Seatbelt 配置；测试凭据只进入工程外临时目录。
-- `phase0/probes.ts`：确定性隔离探针（Seatbelt 读写拒绝、PATH 净化、环境白名单、宿主配置不可读）、进程清理回归测试，以及信息性模型探针。
-- `phase0/run.ts`：入口，生成报告并设置验收退出码。
+- `review/setup.ts`：创建两套样例 Git 仓库、哨兵、仿冒 Weft CLI/MCP、宿主配置副本与 Seatbelt 配置；测试凭据只进入工程外临时目录。
+- `review/probes.ts`：确定性隔离探针（Seatbelt 读写拒绝、PATH 净化、环境白名单、宿主配置不可读）、进程清理回归测试，以及信息性模型探针。
+- `review/run.ts`：入口，生成报告并设置验收退出码。
 
 ## 说明
 
@@ -47,3 +51,13 @@ WEFT_TEST_CODEX_AUTH_FILE="$HOME/.codex/auth.json" npm run phase0
 - Codex 生产 profile：外层 `sandbox-exec`（读取隔离）+ PATH 净化为系统目录 + 托管 CODEX_HOME（仅含凭据）；仅靠 `--ignore-user-config` 无法可靠隔离宿主配置。
 - 外层 Seatbelt 会使 codex 内部命令沙箱无法应用，审查会话不能执行命令——符合纯审查定位。
 
+
+## 双模型对照
+
+`compare.ts` 用同一份冻结输入调用两个适配器。样例和预期在脚本中定义，结果以 JSONL 写到标准输出。配置 Worker 使用的 Codex 测试认证与 Claude 提供商后，从工程根目录运行：
+
+```sh
+WEFT_CODEX_AUTH_FILE="/absolute/path/to/test-codex-auth.json" npm run phase2:compare
+```
+
+在 `--` 后传入样例名可只运行指定案例。复验脚本和报告保留在源码仓库，生成的 `review/work/` 可清理并重新生成。

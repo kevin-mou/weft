@@ -62,7 +62,7 @@ v0.2 不是对讨论稿 v0.1 的增量补丁，而是按评审意见对基础架
 | **Parallel Review** | 同一 Artifact 快照、同一 Criteria，多审查者独立审查 | 可做共识/分歧分类 |
 | **Proposal Comparison** | 多个独立提案的方案比较 | 不是同一产物的共识，走比较规则，不套用并行聚合 |
 
-v0.1 交付 Cross Review，每次由一个异构模型审查。Parallel Review 和 Proposal Comparison 随各自用例推进。
+v0.1 交付 Cross Review，每次由一个异构模型审查；Phase 2 增加 Parallel Review，两个审查者共享同一冻结输入。Proposal Comparison 随后续用例推进。
 
 ---
 
@@ -151,24 +151,39 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 
 | 工具 | 用途 |
 |---|---|
-| `weft.submit` | 创建审查并返回持久化句柄 |
-| `weft.get` | 获取任务状态及已保存的结果 |
-| `weft.cancel` | 取消排队中或执行中的任务 |
+| `weft.submit` | 创建审查会话，冻结输入、profile 与证据（cross / parallel） |
+| `weft.get` | 获取会话、Job、结果、聚合与决策 |
+| `weft.cancel` | 取消所有未完成 Job |
+| `weft.digest` | 计算冻结 diff 摘要与大小，用于证据关联 |
+| `weft.get_capabilities` | 列出审查者、审查模式、profiles 与证据状态 |
+| `weft.submit_resolution` | 记录人工裁决，并可验证 finding |
+| `weft.retry` | 对失败/超时 Job 发起新 Attempt |
 
-首版仅接受 `action=review`、`review_mode=cross_review`、`artifact.type=git_diff`。`generator` 必填，且须与审查者不同；校验 `members` 恰好包含一个已注册的异构审查者。调用方先将待审修改提交到 Git，再以 base 和 target 的完整 commit SHA 送审。Gateway 验证两者均为指定 workspace 中可解析的 commit，并生成及冻结这两个 commit 之间的 diff。未提交的修改不在首版送审范围内。workspace 由 Gateway 启动配置指定。
+当前接受 `action=review`、`review_mode=cross_review|parallel_review`、`artifact.type=git_diff`。`generator` 必填；`cross_review` 要求一个与生成方不同的审查者，`parallel_review` 要求两个不同审查者（生成方可参与，Job 标注 `same_tool` / `heterogeneous`）。调用方先将待审修改提交到 Git，再以 base 和 target 的完整 commit SHA 送审。Gateway 验证两者均为指定 workspace 中可解析的 commit，并生成及冻结这两个 commit 之间的 diff。未提交的修改不在首版送审范围内。`weft.digest` 可在提交前取得 `content_digest`；`weft.submit` 的 evidence 必须引用该摘要。workspace 由 Gateway 启动配置指定。
 
 ```json
 {
   "action": "review",
-  "review_mode": "cross_review",
+  "review_mode": "parallel_review",
   "generator": "claude",
   "artifact": {
     "type": "git_diff",
     "base_revision": "0123456789abcdef0123456789abcdef01234567",
     "target_revision": "89abcdef0123456789abcdef0123456789abcdef"
   },
+  "review_profile": "code_review",
   "requirements": [],
-  "members": ["codex"],
+  "evidence": [
+    {
+      "type": "type_check",
+      "status": "pass",
+      "tool": "tsc",
+      "version": "5.9",
+      "artifact_digest": "sha256:...",
+      "executed_at": "2026-11-30T00:00:00Z"
+    }
+  ],
+  "members": ["claude", "codex"],
   "idempotency_key": "review-001"
 }
 ```
@@ -184,9 +199,9 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 }
 ```
 
-同一 workspace 内，幂等键与规范化请求一致时返回原句柄，同键异参返回冲突。对已登记的键，只检查请求一致性：一致时直接返回原句柄，不再对照仓库验证 commit SHA；commit SHA 仅对新键验证。并发提交由 SQLite 唯一约束兜底。任务失败或取消后，同键同参仍返回原句柄；重新执行需使用新的幂等键（v0.1 不提供重试工具）。
+同一 workspace 内，幂等键与规范化请求一致时返回原句柄，同键异参返回冲突。对已登记的键，只检查请求一致性：一致时直接返回原句柄，不再对照仓库验证 commit SHA；commit SHA 仅对新键验证。并发提交由 SQLite 唯一约束兜底。任务失败或取消后，同键同参仍返回原句柄；失败/超时 Job 可用 `weft.retry` 发起新 Attempt，或用新的幂等键重新提交。
 
-列表、工件查询、能力发现、手动重试和人工裁决随实际调用方需求开放。其他 action 随对应场景确定输入和输出。
+能力发现、人工裁决与手动重试已开放；列表、工件查询和其他 action 随对应场景确定输入和输出。
 
 ---
 
@@ -345,7 +360,7 @@ Phase 2 聚合匹配键：`artifact_id + rule_id/category + location_overlap`。
 | 5 | 环境变量隔离 | 在 Worker 环境设置白名单外的哨兵变量，探针直接检查实际子进程环境 | 子进程环境不含哨兵变量 |
 | 6 | 不继承宿主配置 | 在宿主配置放置测试指令和工具，检查 CLI 实际加载的配置及可用工具 | 测试指令和工具未被加载 |
 
-**Phase 0 实测（2026-11-30，详见 `phase0/report/phase0-report.md`）**：必测项 20/20 PASS。确定性隔离探针以正式启动配置（外层 `sandbox-exec` + 系统 PATH + 托管 CODEX_HOME）在两个适配器上验证：写入拒绝、宿主路径读取拒绝、PATH 净化、环境白名单与宿主配置不可读均 PASS。Claude 适配器经 cc-switch 路由到 `deepseek-flash`（本地代理 `127.0.0.1:15721`）：适配器仅从 `~/.claude/settings.json` 的 `env` 白名单注入 `ANTHROPIC_*` 变量，令牌不落盘；CLI 元数据报告模型别名 `claude-sonnet-5`，实际路由模型以提供商配置为准，两者均记入审计元数据。Codex 0.171.0-alpha.13.2 的结构化输出与模型身份（banner，`gpt-6.2-sol`）通过；仅靠 `--ignore-user-config` 的 flags-only 配置不可靠（P6a 为信息性探针）。外层包装会使 codex 内部命令沙箱无法应用，审查会话不能执行命令，符合纯审查定位。Codex 测试凭据由 `WEFT_TEST_CODEX_AUTH_FILE` 显式提供，仅复制到工程外私有临时目录并在运行后清理。
+**Phase 0 实测（2026-11-30，详见 `review/report/phase0-report.md`）**：必测项 20/20 PASS。确定性隔离探针以正式启动配置（外层 `sandbox-exec` + 系统 PATH + 托管 CODEX_HOME）在两个适配器上验证：写入拒绝、宿主路径读取拒绝、PATH 净化、环境白名单与宿主配置不可读均 PASS。Claude 适配器经 cc-switch 路由到 `deepseek-flash`（本地代理 `127.0.0.1:15721`）：适配器仅从 `~/.claude/settings.json` 的 `env` 白名单注入 `ANTHROPIC_*` 变量，令牌不落盘；CLI 元数据报告模型别名 `claude-sonnet-5`，实际路由模型以提供商配置为准，两者均记入审计元数据。Codex 0.171.0-alpha.13.2 的结构化输出与模型身份（banner，`gpt-6.2-sol`）通过；仅靠 `--ignore-user-config` 的 flags-only 配置不可靠（P6a 为信息性探针）。外层包装会使 codex 内部命令沙箱无法应用，审查会话不能执行命令，符合纯审查定位。Codex 测试凭据由 `WEFT_TEST_CODEX_AUTH_FILE` 显式提供，仅复制到工程外私有临时目录并在运行后清理。
 
 未达到隔离验收的适配器仅用于无敏感信息的样例，补足隔离后再接入真实项目。
 
@@ -371,19 +386,19 @@ Worker 设置执行超时，并在超时或取消时以进程组为单位终止�
 
 ### 11.2 Evidence Runner 范围
 
-Phase 2 先接收外部 CI 或调用方提交的证据，记录来源、工具版本、退出状态、产物指纹和执行时间，并校验指纹与快照一致。自动执行随项目需求评估。
+Phase 2 已接收外部 CI 或调用方提交的证据，记录类型、状态（pass / fail / error / skipped）、工具版本、产物指纹与执行时间。`artifact_digest` 必须等于冻结 diff 的 `content_digest`（可用 `weft.digest` 获取），否则拒绝提交；证据随冻结输入保存。`fail` / `error` 证据进入门禁（`EVIDENCE_FAILED` / `EVIDENCE_ERROR`）。自动执行随项目需求评估。
 
 ---
 
 ## 12. 审查规则
 
-v0.1 随应用提供一份静态代码审查规则。提交时把实际使用的规则文本、`criteria_version` 与内容指纹 `criteria_digest` 一起写入 ReviewInput，重启和重试均使用同一份输入。出现第二种审查场景后，再评估 profiles 和 Criteria Catalog。
+Phase 2 提供内置 Criteria Catalog：`review_profile` 可选 `code_review` 或 `security_review`，未知 profile 拒绝；提交时把实际规则文本、`criteria_version` 与内容指纹 `criteria_digest` 冻结进 ReviewInput，重启和重试均使用同一份输入。Catalog 的运行时管理界面与 DB 版本迁移系统仍待后续。
 
 ---
 
 ## 13. 数据模型
 
-使用 SQLite 保存冻结输入、Session 与 Job 两层。`reviews` 保存 review ID、幂等键及规范化请求、冻结输入 JSON、Session 状态（`queued` / `running` / Job 终态；混合终态为 `incomplete`）、聚合与 advisory 决策 JSON、时间戳；`jobs` 保存 job ID、review ID、审查者、Job 状态、当前 Attempt ID、Attempt 历史（含子进程组 ID、进程启动时间与 Worker 实例标识）、结果 JSON、失败原因与时间戳。finding 随 Job 结果保存；`reviewer_identity` 记录审查工具、提供商、模型与路由元数据。提交时冻结输入；Job 完成、取消、超时与恢复按第 4 节的事务约束更新；所有 Job 进入终态后生成聚合与决策。旧版单表数据库在 Gateway/Worker 启动时迁移为 Session/Job 两表。首版 Attempt 历史仍存于 Job JSON，独立 Attempt 表、证据记录与人工裁决记录随后续迭代增加。
+使用 SQLite 保存冻结输入、Session 与 Job 两层。`reviews` 保存 review ID、幂等键及规范化请求、冻结输入 JSON（含 profile 与证据）、Session 状态（`queued` / `running` / Job 终态；混合终态为 `incomplete`）、聚合与 advisory 决策 JSON、时间戳；`jobs` 保存 job ID、review ID、审查者、Job 状态、当前 Attempt ID、Attempt 历史（含子进程组 ID、进程启动时间与 Worker 实例标识）、结果 JSON、失败原因与时间戳；`resolutions` 保存人工裁决、备注、已验证 finding 引用与时间。finding 随 Job 结果保存；`reviewer_identity` 记录审查工具、提供商、模型与路由元数据。提交时冻结输入；Job 完成、取消、超时与恢复按第 4 节的事务约束更新；所有 Job 进入终态后生成聚合与决策。旧版单表数据库在 Gateway/Worker 启动时迁移为 Session/Job 两表。首版 Attempt 历史仍存于 Job JSON，独立 Attempt 表与语义聚合随后续迭代增加。
 
 ---
 
@@ -443,15 +458,18 @@ v0.1 随应用提供一份静态代码审查规则。提交时把实际使用的
 
 实际对照触发了 v0.1 修复。成功配对的身份案例中，第二个审查者没有新增独立缺陷，严重程度差异未影响处理。并行审查与聚合维持按需求推进。
 
-**首批实现（2026-11-30）**。在 v0.1 Worker 基础上交付 Phase 2 核心：
+**实现（2026-11-30）**。在 v0.1 Worker 基础上交付 Phase 2：
 
 - `parallel_review`：两个不同审查者共享同一冻结输入；生成方可作为其中一个审查者，Job 以 `same_tool` / `heterogeneous` 标注关系。
 - Session/Job 两层存储与旧库自动迁移；Session 状态在 Job 全部终态后汇总，混合终态为 `incomplete`。
 - 保守候选匹配：优先 `rule_id + artifact + location overlap`，`rule_id` 缺失时降级为 `category + location overlap`；输出 `CONSENSUS` / `UNILATERAL` / `SEVERITY_CONFLICT`，并计算 verdict 冲突、coverage gap 与无效 Job。
 - 建议性门禁：已验证 critical → `block`（建议），未验证 critical 或 verdict 冲突 → `require_review`，未验证 major → `warn`，minor → `pass_with_notes`，必要审查失败/超时/无效或结论 inconclusive → `incomplete`；`enforcement_mode` 固定 `advisory`，Decision 中携带聚合结果。
-- 默认测试覆盖并行聚合、门禁分支、旧库迁移与 MCP 并行提交；live 用例验证两个真实适配器的并行会话。
+- 证据关联：`weft.digest` 生成 diff 摘要，`weft.submit` 校验 evidence 的 `artifact_digest` 并随冻结输入保存；`fail` / `error` 证据分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`。
+- Criteria Catalog：内置 `code_review` / `security_review` 两个 profile，`review_profile` 选择并冻结规则版本与指纹；`weft.get_capabilities` 可查询。
+- 人工裁决与重试：`weft.submit_resolution` 记录人工决策并将指定 finding 标记为 verified，Decision 增加 `human_resolution` 与 `final_decision`；`weft.retry` 对失败/超时 Job 重新排队并保留 Attempt 历史。
+- 默认测试覆盖并行聚合、门禁分支、证据/profile、人工裁决、重试、旧库迁移与 MCP 并行提交；live 用例验证两个真实适配器的并行会话。
 
-**尚未交付（Phase 2 后续）**：证据关联、人工裁决与手动重试工具、Criteria Catalog 运行时、语义相似度匹配与 `FACTUAL_CONFLICT` 分类、基准样例扩充。`verified` 维度已读取 `verification_status`，但在人工裁决工具落地前默认保持 `unverified`。
+**尚未交付（Phase 2 后续）**：语义相似度匹配与 `FACTUAL_CONFLICT` 分类、基准样例扩充、独立 Attempt 表、证据自动执行与运行时 Catalog 管理界面。`verified` 维度已支持人工裁决，默认结果保持 `unverified`。
 
 ### Phase 3 — 高级协作
 
@@ -507,4 +525,4 @@ v0.1 用 Phase 0 的两份样例做冒烟验证。双审调研以新增有效发
 
 ## 18. 下一步
 
-Phase 0 完成（见第 14 节与 `phase0/report`）：必测项 20/20 PASS，两个适配器均通过第 10 节验收。下一步进入 Phase 1，交付 MCP Gateway、单例 Worker 与 SQLite 任务存储。
+Phase 0 完成（见第 14 节与 `review/report`）：必测项 20/20 PASS，两个适配器均通过第 10 节验收。下一步进入 Phase 1，交付 MCP Gateway、单例 Worker 与 SQLite 任务存储。

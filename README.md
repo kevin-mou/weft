@@ -35,13 +35,16 @@ MCP 客户端通过 stdio 启动 Gateway。把下方路径替换为本机绝对�
 }
 ```
 
-- `weft.submit` 接受 `action: "review"`、`review_mode: "cross_review" | "parallel_review"`、`generator`、`members`、`artifact` 和 `idempotency_key`。`cross_review` 要求一个与生成方不同的审查者；`parallel_review` 要求两个不同审查者，生成方可作为其中一个（Job 以 `same_tool` / `heterogeneous` 标注关系）。生成方与审查者分别使用 `claude` 和 `codex`。先把工作提交到 Git，再给 `artifact` 传 `type: "git_diff"`、`base_revision` 和 `target_revision` 的完整 SHA。单条 diff 上限为 512 KiB。
-- `weft.get` 按 `review_id` 查询 Session 状态、冻结输入、各 Job 的执行历史与结果，以及聚合和建议性门禁。单 Job 时保留顶层 `attempts` / `result`；多 Job 时使用 `jobs[]`。结果中的 `reviewer_identity` 记录审查工具、实际提供商、模型别名与 `provider_route`（路由地址与模型映射，不含令牌）。
+- `weft.submit` 接受 `action: "review"`、`review_mode: "cross_review" | "parallel_review"`、`generator`、`members`、`artifact`、`review_profile`、`evidence` 和 `idempotency_key`。`cross_review` 要求一个与生成方不同的审查者；`parallel_review` 要求两个不同审查者，生成方可作为其中一个（Job 以 `same_tool` / `heterogeneous` 标注关系）。`review_profile` 可选 `code_review` / `security_review`。`evidence` 的 `artifact_digest` 必须等于冻结 diff 摘要（可先用 `weft.digest` 获取）。先把工作提交到 Git，再给 `artifact` 传 `type: "git_diff"`、`base_revision` 和 `target_revision` 的完整 SHA。单条 diff 上限为 512 KiB。
+- `weft.get` 按 `review_id` 查询 Session 状态、冻结输入、各 Job 的执行历史与结果、聚合、建议性门禁与人工裁决。单 Job 时保留顶层 `attempts` / `result`；多 Job 时使用 `jobs[]`。结果中的 `reviewer_identity` 记录审查工具、实际提供商、模型别名与 `provider_route`（路由地址与模型映射，不含令牌）。
 - `weft.cancel` 按 `review_id` 取消所有未完成 Job。执行中的审查进程在 Worker 的下一次轮询时终止。
+- `weft.digest` 计算 diff 摘要与字节数；`weft.get_capabilities` 列出审查者、模式、profiles 与证据状态。
+- `weft.submit_resolution` 记录人工裁决，可把指定 finding 标记为 verified；Decision 增加 `human_resolution` 与 `final_decision`。
+- `weft.retry` 对失败/超时 Job 重新排队，保留 Attempt 历史；也可用新的幂等键重新提交。
 
-`decision` 为 `advisory`：已验证 critical → `block`（建议），未验证 critical 或 verdict 冲突 → `require_review`，未验证 major → `warn`，minor → `pass_with_notes`，必要审查失败/超时/无效 → `incomplete`。`decision.aggregation` 保存发现匹配、分歧与 coverage gap。
+`decision` 为 `advisory`：已验证 critical → `block`（建议），未验证 critical 或 verdict 冲突 → `require_review`，未验证 major → `warn`，minor → `pass_with_notes`，必要审查失败/超时/无效 → `incomplete`。证据 `fail` / `error` 分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`。`decision.aggregation` 保存发现匹配、分歧与 coverage gap。
 
-同键同请求重放返回原句柄。重新运行失败或取消的任务使用新键。Gateway 断开时 Worker 会继续执行。Worker 崩溃后，确认旧进程组不存在才会重领任务，无法确认时任务会进入失败状态。
+同键同请求重放返回原句柄。失败/超时任务可用 `weft.retry` 重新执行，或用新键重新提交。Gateway 断开时 Worker 会继续执行。Worker 崩溃后，确认旧进程组不存在才会重领任务，无法确认时任务会进入失败状态。
 
 ## 验证
 
@@ -51,3 +54,5 @@ npm test
 ```
 
 已配置两个 CLI 的测试认证时，可通过 `WEFT_LIVE_REVIEW=1 npm test` 执行双向 MCP 集成测试。测试只把生成的样例 diff 送审。
+
+适配器隔离探针和双模型对照的运行方式见[审查复验](review/README.md)。

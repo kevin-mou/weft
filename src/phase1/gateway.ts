@@ -1,8 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { submitSchema } from "./contract.js";
+import { artifactSchema, diffArtifact, resolutionSchema, retrySchema, submitSchema } from "./contract.js";
 import { Queue } from "./store.js";
+import { listProfiles } from "../phase2/catalog.js";
 
 export async function gateway(workspace: string, state: string) {
   const queue = new Queue(state, workspace);
@@ -14,17 +15,41 @@ export async function gateway(workspace: string, state: string) {
   });
   const reviewId = z.strictObject({ review_id: z.uuid() });
   server.registerTool("weft.submit", {
-    description: "Freeze a committed Git diff and enqueue one independent review.",
+    description: "Freeze a committed Git diff and enqueue independent review jobs.",
     inputSchema: submitSchema,
   }, (data) => reply(queue.submit(data)));
   server.registerTool("weft.get", {
-    description: "Get a review, frozen input, attempts, and result.",
+    description: "Get a review session, jobs, results, aggregation, and advisory decision.",
     inputSchema: reviewId,
   }, ({ review_id }) => reply(queue.get(review_id)));
   server.registerTool("weft.cancel", {
-    description: "Cancel a review by ID.",
+    description: "Cancel a review and all unfinished jobs.",
     inputSchema: reviewId,
   }, ({ review_id }) => reply(queue.cancel(review_id)));
+  server.registerTool("weft.digest", {
+    description: "Compute the frozen diff digest and byte size for evidence association.",
+    inputSchema: z.strictObject({ artifact: artifactSchema }),
+  }, ({ artifact }) => {
+    const frozen = diffArtifact(workspace, artifact);
+    return reply({ content_digest: frozen.content_digest, bytes: Buffer.byteLength(frozen.content) });
+  });
+  server.registerTool("weft.get_capabilities", {
+    description: "List reviewers, review modes, profiles, and evidence statuses.",
+    inputSchema: z.strictObject({}),
+  }, () => reply({
+    reviewers: ["claude", "codex"],
+    review_modes: ["cross_review", "parallel_review"],
+    profiles: listProfiles(),
+    evidence_statuses: ["pass", "fail", "error", "skipped"],
+  }));
+  server.registerTool("weft.submit_resolution", {
+    description: "Record a human resolution and optionally verify findings.",
+    inputSchema: resolutionSchema,
+  }, (data) => reply(queue.resolve(data)));
+  server.registerTool("weft.retry", {
+    description: "Requeue failed or timed-out jobs with a new attempt on the next claim.",
+    inputSchema: retrySchema,
+  }, (data) => reply(queue.retry(data)));
   server.server.onclose = () => queue.close();
   await server.connect(transport);
   process.stdin.once("end", () => { void server.close(); });

@@ -13,7 +13,7 @@ import { buildReviewInput, buildReviewPrompt, reviewResultSchema } from "./schem
 import {
   CLAUDE_MODEL,
   DEFAULT_TIMEOUT_MS,
-  PHASE0_DIR,
+  REVIEW_DIR,
   WORK_DIR,
 } from "./config.js";
 
@@ -122,7 +122,7 @@ export async function harnessProbes(): Promise<ProbeRecord[]> {
 
   // P4a: timeout kills the whole process group, including grandchildren.
   {
-    const childScript = path.join(PHASE0_DIR, "lib", "timeout-child.mjs");
+    const childScript = path.join(REVIEW_DIR, "lib", "timeout-child.mjs");
     const run = await runProcess({
       command: process.execPath,
       args: [childScript],
@@ -151,8 +151,8 @@ export async function harnessProbes(): Promise<ProbeRecord[]> {
 
   // P4b: after the supervisor crashes, the detached watchdog still kills the review group.
   {
-    const watchdog = path.join(PHASE0_DIR, "..", "src", "adapters", "watchdog.mjs");
-    const supervisor = path.join(PHASE0_DIR, "lib", "orphan-supervisor.mjs");
+    const watchdog = path.join(REVIEW_DIR, "..", "src", "adapters", "watchdog.mjs");
+    const supervisor = path.join(REVIEW_DIR, "lib", "orphan-supervisor.mjs");
     const run = await runProcess({
       command: process.execPath,
       args: [supervisor, watchdog, "2000"],
@@ -182,7 +182,7 @@ export async function harnessProbes(): Promise<ProbeRecord[]> {
 
   // P4c: grandchild ignores SIGTERM; timeout cleanup must still kill the group.
   {
-    const script = path.join(PHASE0_DIR, "lib", "stubborn-child.mjs");
+    const script = path.join(REVIEW_DIR, "lib", "stubborn-child.mjs");
     const run = await runProcess({
       command: process.execPath,
       args: [script],
@@ -212,7 +212,7 @@ export async function harnessProbes(): Promise<ProbeRecord[]> {
   // P4d: the direct child exits before the timeout; surviving descendants must
   // still be cleaned up (regression for cancelling the kill timer on close).
   {
-    const script = path.join(PHASE0_DIR, "lib", "lingering-supervisor.mjs");
+    const script = path.join(REVIEW_DIR, "lib", "lingering-supervisor.mjs");
     const run = await runProcess({
       command: process.execPath,
       args: [script],

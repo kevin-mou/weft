@@ -9,7 +9,7 @@
     "types": ["node"],
     "resolveJsonModule": true
   },
-  "include": ["src", "phase0", "phase2", "test"],
+  "include": ["src", "review"],
   "rootDir": ".",
-  "exclude": ["node_modules", "dist", "phase0/work", "phase0/report"]
+  "exclude": ["node_modules", "dist", "review/work", "review/report"]
 }

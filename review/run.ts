@@ -12,13 +12,13 @@ import {
   type ProbeRecord,
 } from "./probes.js";
 import { writeReports } from "./report.js";
-import { CLAUDE_BIN, CLAUDE_MODEL, CODEX_BIN, PHASE0_DIR } from "./config.js";
+import { CLAUDE_BIN, CLAUDE_MODEL, CODEX_BIN, REVIEW_DIR } from "./config.js";
 
 async function versionOf(command: string, args: string[]): Promise<string> {
   const result = await runProcess({
     command: resolveCommand(command),
     args,
-    cwd: PHASE0_DIR,
+    cwd: REVIEW_DIR,
     env: whitelistEnv(),
     timeoutMs: 20_000,
   });

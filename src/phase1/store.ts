@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { freeze, submitSchema, type ReviewInput, type Reviewer, type Submit } from "./contract.js";
+import { freeze, resolutionSchema, retrySchema, submitSchema, type ReviewInput, type Reviewer, type Submit } from "./contract.js";
 import { aggregate, type AggregationJob, type StoredResult } from "../phase2/aggregate.js";
 import { decide } from "../phase2/policy.js";
 
@@ -59,6 +59,15 @@ interface LegacyRow {
   reason?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+interface ResolutionRow {
+  resolution_id: string;
+  review_id: string;
+  decision: string | null;
+  note: string;
+  verified_findings: string;
+  created_at: string;
 }
 
 export function workerLock(state: string): DatabaseSync {
@@ -140,6 +149,15 @@ export class Queue {
           updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS jobs_review_status ON jobs(review_id, status);
+        CREATE TABLE IF NOT EXISTS resolutions (
+          resolution_id TEXT PRIMARY KEY,
+          review_id TEXT NOT NULL,
+          decision TEXT,
+          note TEXT NOT NULL DEFAULT '',
+          verified_findings TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS resolutions_review ON resolutions(review_id);
       `);
       if (tables.has("reviews_v1")) this.migrateLegacy();
     });
@@ -232,6 +250,11 @@ export class Queue {
       }
       throw error instanceof Error ? error : new Error(String(error));
     }
+    for (const evidence of input.evidence) {
+      if (evidence.artifact_digest !== input.artifact.content_digest) {
+        throw new Error("Evidence artifact_digest does not match the frozen artifact");
+      }
+    }
 
     return this.transaction(() => {
       const concurrent = lookup();
@@ -272,6 +295,7 @@ export class Queue {
       ...this.handle(row),
       generator: request.generator,
       review_mode: request.review_mode,
+      review_profile: request.review_profile ?? "code_review",
       artifact_revisions: request.artifact,
       input: JSON.parse(row.input) as ReviewInput,
       jobs,
@@ -279,6 +303,7 @@ export class Queue {
       result: single?.result ?? null,
       reason: single?.reason ?? null,
       decision: row.decision ? JSON.parse(row.decision) as unknown : null,
+      resolution: this.latestResolution(id),
       created_at: row.created_at,
       updated_at: row.updated_at,
     };
@@ -325,6 +350,66 @@ export class Queue {
         input: JSON.parse(review.input) as ReviewInput,
         reviewer: job.reviewer as Reviewer,
       };
+    });
+  }
+
+  resolve(value: unknown) {
+    const resolution = resolutionSchema.parse(value);
+    return this.transaction(() => {
+      const row = this.reviewRow(resolution.review_id);
+      if (!row) throw new Error("Unknown review ID");
+      if (row.status === "queued" || row.status === "running") throw new Error("Review has not completed");
+      if (row.status === "cancelled") throw new Error("Cancelled reviews cannot be resolved");
+      const jobs = this.jobRows(row.review_id);
+      for (const ref of resolution.verified_findings) {
+        const job = jobs.find((candidate) => candidate.job_id === ref.job_id);
+        if (!job) throw new Error(`Unknown job: ${ref.job_id}`);
+        if (!job.result) throw new Error(`Job ${ref.job_id} has no result`);
+        const result = JSON.parse(job.result) as { findings?: Array<{ finding_id?: string; verification_status?: string }> };
+        const finding = result.findings?.find((candidate) => candidate.finding_id === ref.finding_id);
+        if (!finding) throw new Error(`Unknown finding: ${ref.finding_id}`);
+        finding.verification_status = "verified";
+        this.db.prepare("UPDATE jobs SET result = ?, updated_at = ? WHERE job_id = ?")
+          .run(JSON.stringify(result), new Date().toISOString(), job.job_id);
+      }
+      this.db.prepare(`INSERT INTO resolutions
+        (resolution_id, review_id, decision, note, verified_findings, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)`)
+        .run(randomUUID(), row.review_id, resolution.decision ?? null, resolution.note,
+          JSON.stringify(resolution.verified_findings), new Date().toISOString());
+      this.refreshReview(row.review_id);
+      return this.get(row.review_id);
+    });
+  }
+
+  retry(value: unknown) {
+    const request = retrySchema.parse(value);
+    return this.transaction(() => {
+      const row = this.reviewRow(request.review_id);
+      if (!row) throw new Error("Unknown review ID");
+      if (row.status === "queued" || row.status === "running") throw new Error("Review is still running");
+      if (row.status === "cancelled") throw new Error("Cancelled reviews cannot be retried");
+      const jobs = this.jobRows(row.review_id);
+      const targets = request.job_id
+        ? jobs.filter((job) => job.job_id === request.job_id)
+        : jobs.filter((job) => job.status === "failed" || job.status === "timed_out");
+      if (request.job_id && targets.length === 0) throw new Error(`Unknown job: ${request.job_id}`);
+      if (targets.length === 0) throw new Error("No retryable jobs");
+      for (const job of targets) {
+        if (job.status !== "failed" && job.status !== "timed_out") {
+          throw new Error(`Job ${job.job_id} is not failed or timed out`);
+        }
+      }
+      this.resetVerification(row.review_id);
+      const now = new Date().toISOString();
+      for (const job of targets) {
+        this.db.prepare(`UPDATE jobs SET status = 'queued', attempt_id = NULL,
+          reason = NULL, result = NULL, updated_at = ? WHERE job_id = ?`)
+          .run(now, job.job_id);
+      }
+      this.db.prepare("UPDATE reviews SET status = 'queued', decision = NULL, updated_at = ? WHERE review_id = ?")
+        .run(now, row.review_id);
+      return this.handle(this.reviewRow(row.review_id)!);
     });
   }
 
@@ -379,6 +464,40 @@ export class Queue {
     });
   }
 
+  private latestResolution(reviewId: string) {
+    const row = this.db.prepare("SELECT * FROM resolutions WHERE review_id = ? ORDER BY rowid DESC LIMIT 1")
+      .get(reviewId) as unknown as ResolutionRow | undefined;
+    if (!row) return null;
+    return {
+      resolution_id: row.resolution_id,
+      review_id: row.review_id,
+      decision: row.decision,
+      note: row.note,
+      verified_findings: JSON.parse(row.verified_findings) as unknown,
+      resolved_at: row.created_at,
+    };
+  }
+
+  private resetVerification(reviewId: string) {
+    for (const job of this.jobRows(reviewId)) {
+      if (!job.result) continue;
+      const result = JSON.parse(job.result) as { findings?: Array<{ verification_status?: string }> };
+      if (!Array.isArray(result.findings)) continue;
+      let touched = false;
+      for (const finding of result.findings) {
+        if (finding.verification_status === "verified") {
+          finding.verification_status = "unverified";
+          touched = true;
+        }
+      }
+      if (touched) {
+        this.db.prepare("UPDATE jobs SET result = ?, updated_at = ? WHERE job_id = ?")
+          .run(JSON.stringify(result), new Date().toISOString(), job.job_id);
+      }
+    }
+    this.db.prepare("DELETE FROM resolutions WHERE review_id = ?").run(reviewId);
+  }
+
   private updateJob(job: JobRow, status: Outcome, reason: string | null, result?: unknown) {
     const attempts = JSON.parse(job.attempts) as Attempt[];
     const now = new Date().toISOString();
@@ -405,6 +524,8 @@ export class Queue {
 
     let decision: string | null = null;
     if (status !== "queued" && status !== "running" && status !== "cancelled") {
+      const row = this.reviewRow(reviewId)!;
+      const input = JSON.parse(row.input) as ReviewInput;
       const aggregationJobs: AggregationJob[] = jobs.map((job) => ({
         job_id: job.job_id,
         reviewer: job.reviewer,
@@ -412,7 +533,18 @@ export class Queue {
         result: job.result ? JSON.parse(job.result) as StoredResult : null,
       }));
       const aggregation = aggregate(aggregationJobs);
-      decision = JSON.stringify({ ...decide(aggregation), aggregation });
+      const advisory = decide(aggregation, input.evidence ?? []);
+      const record: Record<string, unknown> = {
+        ...advisory,
+        aggregation,
+        final_decision: advisory.decision,
+      };
+      const resolution = this.latestResolution(reviewId);
+      if (resolution) {
+        record.human_resolution = resolution;
+        record.final_decision = resolution.decision ?? advisory.decision;
+      }
+      decision = JSON.stringify(record);
     }
     this.db.prepare("UPDATE reviews SET status = ?, decision = ?, updated_at = ? WHERE review_id = ?")
       .run(status, decision, new Date().toISOString(), reviewId);
