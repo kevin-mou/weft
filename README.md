@@ -14,6 +14,12 @@ Weft 通过 MCP 提交已提交的 Git diff，由独立 Worker 调用 Claude Cod
 - `src/gateway.ts`、`src/cli.ts`：MCP 与命令行入口。
 - `test/`：默认与 live 集成测试；`benchmark/`：双模型基准；`tools/probes/`：Phase 0 隔离探针。
 
+## 架构图
+
+[查看架构图 PNG](docs/diagrams/weft-mcp-interaction.png) · [可编辑 SVG](docs/diagrams/weft-mcp-interaction.svg)
+
+多个编程工具作为 MCP 客户端，通过 stdio 启动各自的 Gateway 子进程；它们共享同一 workspace 的 SQLite 队列、Worker 和审查状态，而不是共享聊天或 topic。一次 `weft.submit` / `weft.rereview` 创建一个以 `review_id` 标识的 Review Session：Gateway 冻结输入并返回异步句柄，Worker 领取 Job 后会启动隔离的 Claude Code / Codex 审查进程，并把结构化结果回写到队列；客户端通过 `weft.get` 轮询状态和 Decision。`rereview` 通过 `parent_review_id` 串联版本链，但仍是新的 Review Session。
+
 ## 启动
 
 ```sh
