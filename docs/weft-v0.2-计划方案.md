@@ -205,7 +205,7 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 
 `weft.compare` 接收两个已完成审查的 `review_id`，输出 finding 级版本差异与决策变化；`weft.stats` 汇总当前 workspace 的质量指标，支持 `since` 与 `review_profile` 过滤。两者只读取已保存的 decision、result 与 Attempt，不新增持久化表。
 
-`weft.run_evidence` 仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行本地命令，捕获退出状态与有限输出，返回带冻结 diff 摘要的 evidence；调用方再将结果传给 `weft.submit`。它不自动在每次审查前执行命令，也不替代隔离审查。
+`weft.run_evidence` 仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行本地命令，捕获退出状态与有限输出，返回带冻结 diff 摘要的 evidence；调用方可将结果传给 `weft.submit`，也可使用 `weft.submit` 的 `evidence_commands` 在冻结前自动执行。它不替代隔离审查。
 
 `weft.upsert_profile` 管理数据库中的自定义 Criteria profile；内置 profile 不可覆盖。`weft.get_capabilities` 返回内置与自定义 profile、source 与 `schema_version`。
 
@@ -485,7 +485,7 @@ Worker 设置执行超时，并在超时或取消时以进程组为单位终止�
 
 Phase 2 已接收外部 CI 或调用方提交的证据，记录类型、状态（pass / fail / error / skipped）、工具版本、产物指纹与执行时间。`artifact_digest` 必须等于冻结 diff 的 `content_digest`（可用 `weft.digest` 获取），否则拒绝提交；证据随冻结输入保存。`fail` / `error` 证据进入门禁（`EVIDENCE_FAILED` / `EVIDENCE_ERROR`）。
 
-`weft.run_evidence` 提供受控的本地执行入口：仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行命令，使用净化环境与超时/进程组清理，返回 evidence 记录。它不会自动插入每次审查，也不会绕过人工决定是否提交证据；命令输出写入 evidence `details` 前截断到 4000 字符。该入口不提供文件系统沙箱，只应运行可信命令；审查适配器仍保持不能执行命令的隔离定位。
+`weft.run_evidence` 提供受控的本地执行入口：仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行命令，使用净化环境与超时/进程组清理，返回 evidence 记录。`weft.submit` 的 `evidence_commands` 在冻结前自动执行同一 runner，并把结果并入 evidence；它不会绕过人工决定是否提交，命令输出写入 evidence `details` 前截断到 4000 字符。该入口不提供文件系统沙箱，只应运行可信命令；审查适配器仍保持不能执行命令的隔离定位。
 
 ---
 
@@ -567,7 +567,7 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 默认可选 `code_revi
 - 事实冲突：同一位置/规则下文本相似度低于 0.2 的双方 finding 不合并，进入 `factual_conflicts`，门禁提升为 `require_review`；该分类是启发式候选，需人工复核。
 - Session/Job 两层存储与独立 `attempts` 表：启动时从旧 `jobs.attempts` JSON 迁移；恢复使用表中的进程组与启动时间，运行时不再依赖 JSON 历史。
 - 建议性门禁：已验证 critical → `block`（建议），未验证 critical 或 verdict 冲突 → `require_review`，未验证 major → `warn`，minor → `pass_with_notes`，必要审查失败/超时/无效或结论 inconclusive → `incomplete`；`enforcement_mode` 固定 `advisory`，Decision 中携带聚合结果。
-- 证据关联：`weft.digest` 生成 diff 摘要，`weft.submit` 校验 evidence 的 `artifact_digest` 并随冻结输入保存；`fail` / `error` 证据分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`。`weft.run_evidence` 在显式 opt-in 下执行本地命令并生成 evidence，不在审查中自动运行。
+- 证据关联：`weft.digest` 生成 diff 摘要，`weft.submit` 校验 evidence 的 `artifact_digest` 并随冻结输入保存，`evidence_commands` 可在冻结前自动执行命令并合并 evidence；`fail` / `error` 证据分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`。`weft.run_evidence` 供单独执行/预览。
 - Criteria Catalog：内置 `code_review` / `security_review` 两个 profile；`weft.upsert_profile` 写入数据库自定义 profile，`weft.get_capabilities` 返回来源与 `schema_version`；`schema_migrations` 记录 DB schema 版本。
 - 人工裁决与重试：`weft.submit_resolution` 记录人工决策并将指定 finding 标记为 verified，Decision 增加 `human_resolution` 与 `final_decision`；`weft.retry` 对失败/超时 Job 重新排队并保留 Attempt 历史。
 - 基准与默认测试：对照脚本扩充到 6 个案例；默认测试覆盖并行聚合、语义匹配、事实冲突、门禁分支、证据/profile、人工裁决、重试、独立 Attempt 迁移、证据执行、运行时 profile 与旧库迁移；live 用例验证两个真实适配器的并行、定向复审与提案比较。

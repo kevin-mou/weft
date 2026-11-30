@@ -1,22 +1,28 @@
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { artifactSchema, diffArtifact } from "../phase1/contract.js";
+import { artifactSchema, diffArtifact, type Evidence } from "../phase1/contract.js";
 import { resolveCommand } from "../adapters/exec.js";
 import { whitelistEnv } from "../adapters/env.js";
 import { runProcess } from "../adapters/spawn.js";
 
-export const evidenceExecutionSchema = z.strictObject({
-  artifact: artifactSchema,
+const commandFields = {
   command: z.array(z.string().min(1).max(2000)).min(1).max(32),
   cwd: z.string().min(1).max(1000).optional(),
   timeout_ms: z.number().int().min(100).max(600_000).default(120_000),
   type: z.string().min(1).max(100).optional(),
+};
+
+export const evidenceCommandSchema = z.strictObject(commandFields);
+
+export const evidenceExecutionSchema = z.strictObject({
+  artifact: artifactSchema,
+  ...commandFields,
 });
 
 export type EvidenceExecution = z.infer<typeof evidenceExecutionSchema>;
 
-export async function runEvidence(workspace: string, request: EvidenceExecution) {
+export async function runEvidence(workspace: string, request: EvidenceExecution): Promise<Evidence> {
   if (process.env.WEFT_ALLOW_EVIDENCE_EXEC !== "1") {
     throw new Error("Evidence execution is disabled; set WEFT_ALLOW_EVIDENCE_EXEC=1");
   }
@@ -34,7 +40,7 @@ export async function runEvidence(workspace: string, request: EvidenceExecution)
     timeoutMs: request.timeout_ms,
     killGroupOnClose: true,
   });
-  const status = result.error || !result.groupGone
+  const status: Evidence["status"] = result.error || !result.groupGone
     ? "error"
     : result.timedOut ? "error" : result.exitCode === 0 ? "pass" : "fail";
   const details = [

@@ -6,8 +6,12 @@ import { Queue } from "./store.js";
 import { compareSchema } from "../phase3/compare.js";
 import { statsSchema } from "../phase3/stats.js";
 import { proposalComparisonSchema } from "../phase3/proposals.js";
-import { evidenceExecutionSchema, runEvidence } from "../phase3/evidence.js";
+import { evidenceCommandSchema, evidenceExecutionSchema, runEvidence } from "../phase3/evidence.js";
 import { profileUpsertSchema } from "../phase3/catalog.js";
+
+const submitWithEvidenceSchema = submitSchema.extend({
+  evidence_commands: z.array(evidenceCommandSchema).max(10).default([]),
+});
 
 export async function gateway(workspace: string, state: string) {
   const queue = new Queue(state, workspace);
@@ -20,8 +24,16 @@ export async function gateway(workspace: string, state: string) {
   const reviewId = z.strictObject({ review_id: z.uuid() });
   server.registerTool("weft.submit", {
     description: "Freeze a committed Git diff and enqueue independent review jobs.",
-    inputSchema: submitSchema,
-  }, (data) => reply(queue.submit(data)));
+    inputSchema: submitWithEvidenceSchema,
+  }, async (data) => {
+    const { evidence_commands: commands, ...request } = data;
+    if (commands.length === 0) return reply(queue.submit(request));
+    const evidence = [...request.evidence];
+    for (const command of commands) {
+      evidence.push(await runEvidence(workspace, { artifact: request.artifact, ...command }));
+    }
+    return reply(queue.submit({ ...request, evidence }));
+  });
   server.registerTool("weft.rereview", {
     description: "Review a new diff against the findings of a completed review.",
     inputSchema: rereviewSchema,

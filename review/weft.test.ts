@@ -136,7 +136,13 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
   expect((capabilities.structuredContent as { profiles: unknown[] }).profiles).toHaveLength(2);
   const digest = await client.callTool({ name: "weft.digest", arguments: { artifact: request.artifact } });
   expect((digest.structuredContent as { content_digest: string }).content_digest).toMatch(/^sha256:[0-9a-f]{64}$/);
-  const submitted = await client.callTool({ name: "weft.submit", arguments: request })
+  const submitted = await client.callTool({
+    name: "weft.submit",
+    arguments: {
+      ...request,
+      evidence_commands: [{ command: ["/bin/echo", "auto"], timeout_ms: 5000 }],
+    },
+  })
     .finally(() => client.close());
   const handle = submitted.structuredContent as { review_id: string };
   expect(handle).toMatchObject({ status: "queued" });
@@ -144,7 +150,10 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
   try {
     const args = { review_id: handle.review_id };
     expect((await reconnect.callTool({ name: "weft.get", arguments: args })).structuredContent)
-      .toMatchObject({ status: "queued" });
+      .toMatchObject({
+        status: "queued",
+        input: { evidence: [expect.objectContaining({ status: "pass", tool: "/bin/echo" })] },
+      });
     expect((await reconnect.callTool({ name: "weft.cancel", arguments: args })).structuredContent)
       .toMatchObject({ status: "cancelled" });
 
