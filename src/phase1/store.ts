@@ -434,6 +434,10 @@ export class Queue {
     });
   }
 
+  hasKey(key: string): boolean {
+    return this.db.prepare("SELECT 1 FROM reviews WHERE key = ?").get(key) !== undefined;
+  }
+
   submit(value: unknown) {
     const request = submitSchema.parse(value);
     validateRequest(request);
