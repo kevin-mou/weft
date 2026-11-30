@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 const WATCHDOG_SCRIPT = fileURLToPath(new URL("./watchdog.mjs", import.meta.url));
@@ -12,6 +13,9 @@ export interface RunProcessOptions {
   env: Record<string, string>;
   timeoutMs: number;
   stdin?: string;
+  signal?: AbortSignal;
+  cleanupDir?: string;
+  onStart?: (pgid: number) => void;
   /** Extra time before the independent watchdog fires after the supervisor deadline. */
   watchdogGraceMs?: number;
   /** After the direct child exits, kill any surviving process-group members. */
@@ -42,12 +46,12 @@ export function killProcessGroup(pid: number, signal: NodeJS.Signals = "SIGKILL"
   }
 }
 
-function groupAlive(pgid: number): boolean {
+export function groupAlive(pgid: number): boolean {
   try {
     process.kill(-pgid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
@@ -74,6 +78,12 @@ export async function ensureGroupGone(pgid: number, deadlineMs = GROUP_DRAIN_MS)
  */
 export function runProcess(options: RunProcessOptions): Promise<RunProcessResult> {
   const started = Date.now();
+  const graceMs = options.watchdogGraceMs ?? GROUP_DRAIN_MS;
+  const watchdogMs = options.timeoutMs + graceMs;
+  if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs <= 0 ||
+      !Number.isSafeInteger(graceMs) || graceMs < 0 || watchdogMs > 2_147_483_647) {
+    return Promise.reject(new Error("Invalid review process timeout"));
+  }
 
   return new Promise((resolve) => {
     let settled = false;
@@ -88,12 +98,22 @@ export function runProcess(options: RunProcessOptions): Promise<RunProcessResult
     let stdoutBytes = 0;
     let stderrBytes = 0;
 
-    const child = spawn(options.command, options.args, {
+    // The review command must not start before the independent watchdog exists.
+    // If the Worker dies before opening fd 3, EOF makes the launcher exit.
+    const guarded = options.onStart !== undefined;
+    const command = guarded ? "/bin/sh" : options.command;
+    const args = guarded ? [
+      "-c", 'IFS= read -r ready <&3 && [ "$ready" = go ] || exit 125; exec 3<&-; exec "$@"',
+      "weft-launch", options.command, ...options.args,
+    ] : options.args;
+    const child = spawn(command, args, {
       cwd: options.cwd,
       env: options.env,
       detached: true,
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: guarded ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
     });
+    const launchGate = child.stdio[3] as Writable | undefined;
+    launchGate?.on("error", () => {});
 
     child.stdout?.on("data", (chunk: Buffer) => {
       if (stdoutBytes >= MAX_OUTPUT_BYTES) return;
@@ -112,6 +132,7 @@ export function runProcess(options: RunProcessOptions): Promise<RunProcessResult
     ): Promise<void> => {
       if (settled) return;
       settled = true;
+      options.signal?.removeEventListener("abort", abort);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (escalateTimer) clearTimeout(escalateTimer);
 
@@ -150,6 +171,13 @@ export function runProcess(options: RunProcessOptions): Promise<RunProcessResult
       void finish(exitCode, signal);
     });
 
+    const abort = () => {
+      if (child.pid) killProcessGroup(child.pid);
+    };
+    options.signal?.addEventListener("abort", abort, { once: true });
+    if (options.signal?.aborted) abort();
+    child.stdin?.on("error", () => {});
+
     if (options.stdin !== undefined) {
       child.stdin?.end(options.stdin);
     } else {
@@ -157,13 +185,50 @@ export function runProcess(options: RunProcessOptions): Promise<RunProcessResult
     }
 
     if (child.pid) {
-      const watchdogMs = options.timeoutMs + (options.watchdogGraceMs ?? GROUP_DRAIN_MS);
-      watchdog = spawn(process.execPath, [WATCHDOG_SCRIPT, String(child.pid), String(watchdogMs)], {
+      const deadline = guarded ? started + watchdogMs : watchdogMs;
+      watchdog = spawn(process.execPath, [WATCHDOG_SCRIPT, String(child.pid), String(deadline), ...(options.cleanupDir ? [options.cleanupDir] : [])], {
         detached: true,
-        stdio: "ignore",
-        env: { PATH: options.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin" },
+        stdio: guarded ? ["ignore", "pipe", "ignore"] : "ignore",
+        env: {
+          PATH: options.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin",
+          ...(guarded ? { WEFT_WATCHDOG_ACK: "1" } : {}),
+        },
+      });
+      watchdog.on("error", (error) => {
+        spawnError = String(error);
+        abort();
       });
       watchdog.unref();
+      if (guarded) {
+        watchdog.once("exit", () => {
+          if (settled || timedOut || options.signal?.aborted) return;
+          spawnError = "Watchdog exited before review completed";
+          abort();
+        });
+        let acknowledgement = "";
+        watchdog.stdout?.setEncoding("utf8");
+        watchdog.stdout?.on("data", (data: string) => {
+          if (!launchGate || launchGate.writableEnded || settled || timedOut || options.signal?.aborted) return;
+          if (Date.now() - started >= options.timeoutMs) {
+            timedOut = true;
+            abort();
+            return;
+          }
+          acknowledgement += data;
+          if (acknowledgement === "ready\n") {
+            launchGate.end("go\n");
+            try {
+              options.onStart?.(child.pid!);
+            } catch (error) {
+              spawnError = String(error);
+              abort();
+            }
+          } else if (!"ready\n".startsWith(acknowledgement)) {
+            spawnError = "Invalid watchdog acknowledgement";
+            abort();
+          }
+        });
+      }
 
       timeoutTimer = setTimeout(() => {
         timedOut = true;

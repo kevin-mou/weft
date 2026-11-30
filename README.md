@@ -1,0 +1,51 @@
+# Weft v0.1
+
+Weft 通过 MCP 提交已提交的 Git diff，由独立 Worker 调用 Claude Code 或 Codex 完成结构化审查。每个 workspace 同时运行一个 Worker。当前审查隔离使用 macOS Seatbelt，要求 Node.js 24、Git 和已配置认证的审查 CLI。
+
+## 启动
+
+```sh
+npm ci
+npm run build
+export WEFT_CODEX_AUTH_FILE="/absolute/path/to/dedicated-codex-auth.json"
+node dist/src/cli.js worker /absolute/path/to/repo
+```
+
+Worker 在前台运行，状态和日志写到 stderr。可以重定向到指定的日志文件。队列和审查记录保存在 `~/.weft/<workspace-hash>/queue.sqlite`，其中包含完整 diff。每个审查进程使用私有临时目录，正常结束后清理。Codex 凭据只在该目录内使用。
+
+| Worker 环境变量 | 用途 |
+|---|---|
+| `WEFT_CODEX_AUTH_FILE` | Codex 使用的独立认证文件 |
+| `WEFT_CODEX_BIN` | 可选，Codex 原生可执行文件，默认使用 ChatGPT.app 内置版本 |
+| `WEFT_CLAUDE_BIN` | 可选，Claude Code 原生可执行文件，默认从调用方 PATH 解析 |
+| `WEFT_CLAUDE_PROVIDER_SETTINGS` | 可选，Claude 提供商配置文件，默认使用 Worker 的 `~/.claude/settings.json`。仅注入允许的 `ANTHROPIC_*` 环境变量 |
+| `WEFT_CLAUDE_MODEL` | 可选，默认 `sonnet` |
+| `WEFT_REVIEW_TIMEOUT_MS` | 可选，默认 120000 |
+
+MCP 客户端通过 stdio 启动 Gateway。把下方路径替换为本机绝对路径，并让 Gateway 和 Worker 使用同一用户、同一个 workspace。
+
+```json
+{
+  "mcpServers": {
+    "weft": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/weft/dist/src/cli.js", "gateway", "/absolute/path/to/repo"]
+    }
+  }
+}
+```
+
+- `weft.submit` 接受 `action: "review"`、`review_mode: "cross_review"`、`generator`、单元素 `members`、`artifact` 和 `idempotency_key`。生成方与审查者分别使用 `claude` 和 `codex`。先把工作提交到 Git，再给 `artifact` 传 `type: "git_diff"`、`base_revision` 和 `target_revision` 的完整 SHA。单条 diff 上限为 512 KiB。
+- `weft.get` 按 `review_id` 查询状态、冻结输入、执行历史和结果。
+- `weft.cancel` 按 `review_id` 取消任务。执行中的审查进程在 Worker 的下一次轮询时终止。
+
+同键同请求重放返回原句柄。重新运行失败或取消的任务使用新键。Gateway 断开时 Worker 会继续执行。Worker 崩溃后，确认旧进程组不存在才会重领任务，无法确认时任务会进入失败状态。
+
+## 验证
+
+```sh
+npm run typecheck
+npm test
+```
+
+已配置两个 CLI 的测试认证时，可通过 `WEFT_LIVE_REVIEW=1 npm test` 执行双向 MCP 集成测试。测试只把生成的样例 diff 送审。

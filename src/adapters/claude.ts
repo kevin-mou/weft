@@ -68,8 +68,12 @@ export interface AdapterIdentity {
 
 export interface ClaudeRunOptions {
   prompt: string;
+  promptOnStdin?: boolean;
   cwd: string;
   timeoutMs: number;
+  signal?: AbortSignal;
+  cleanupDir?: string;
+  onStart?: (pgid: number) => void;
   bin?: string;
   model?: string;
   schema?: object;
@@ -107,7 +111,7 @@ export function buildClaudeArgs(options: ClaudeRunOptions): string[] {
   if (options.restricted !== false) args.push("--restricted");
   if (options.model) args.push("--model", options.model);
   if (options.schema) args.push("--json-schema", JSON.stringify(options.schema));
-  args.push(options.prompt);
+  if (!options.promptOnStdin) args.push(options.prompt);
   return args;
 }
 
@@ -128,6 +132,10 @@ export async function runClaude(options: ClaudeRunOptions): Promise<ClaudeRun> {
     cwd: options.cwd,
     env: whitelistEnv({ ...(provider?.env ?? {}), ...options.extraEnv }),
     timeoutMs: options.timeoutMs,
+    stdin: options.promptOnStdin ? options.prompt : undefined,
+    signal: options.signal,
+    cleanupDir: options.cleanupDir,
+    onStart: options.onStart,
   });
 
   let json: Record<string, unknown> | undefined;

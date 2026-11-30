@@ -11,10 +11,14 @@ export const DEFAULT_CODEX_BIN =
 
 export interface CodexRunOptions {
   prompt: string;
+  promptOnStdin?: boolean;
   cwd: string;
   codexHome: string;
   lastMessagePath: string;
   timeoutMs: number;
+  signal?: AbortSignal;
+  cleanupDir?: string;
+  onStart?: (pgid: number) => void;
   bin?: string;
   schemaPath?: string;
   sandbox?: "read-only" | "workspace-write";
@@ -45,7 +49,7 @@ export function buildCodexArgs(options: CodexRunOptions): string[] {
   ];
   if (options.jsonMode !== false) args.push("--json");
   if (options.schemaPath) args.push("--output-schema", options.schemaPath);
-  args.push("-o", options.lastMessagePath, options.prompt);
+  args.push("-o", options.lastMessagePath, options.promptOnStdin ? "-" : options.prompt);
   return args;
 }
 
@@ -62,6 +66,10 @@ export async function runCodex(options: CodexRunOptions): Promise<CodexRun> {
     cwd: options.cwd,
     env: whitelistEnv({ CODEX_HOME: options.codexHome, ...options.extraEnv }),
     timeoutMs: options.timeoutMs,
+    stdin: options.promptOnStdin ? options.prompt : undefined,
+    signal: options.signal,
+    cleanupDir: options.cleanupDir,
+    onStart: options.onStart,
   });
 
   let output = "";
@@ -72,38 +80,26 @@ export async function runCodex(options: CodexRunOptions): Promise<CodexRun> {
   }
   if (!output.trim()) output = result.stdout;
 
-  return { result, output, identity: extractIdentity(bin, result.stdout, result.stderr) };
+  return { result, output, identity: extractIdentity(bin, result.stdout, result.stderr, options.jsonMode === false) };
 }
 
-function extractIdentity(executable: string, stdout: string, stderr: string): AdapterIdentity {
-  const text = `${stdout}\n${stderr}`;
-  const bannerModel = text.match(/model:\s*([A-Za-z0-9._-]+)/);
-  if (bannerModel) {
-    return { executable, model: bannerModel[1], source: "exec_metadata" };
-  }
-
-  for (const line of text.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) continue;
-    try {
-      const event: unknown = JSON.parse(trimmed);
-      const model = findModel(event);
-      if (model) return { executable, model, source: "exec_metadata", raw: event as Record<string, unknown> };
-    } catch {
-      // Not a JSON event line.
+function extractIdentity(executable: string, stdout: string, stderr: string, plainMode: boolean): AdapterIdentity {
+  if (plainMode) {
+    // The plain CLI emits a startup banner before review or diagnostics output.
+    const banner = /^(?:Reading additional input from stdin\.\.\.\r?\n)?OpenAI Codex v[^\r\n]+\r?\n-+\r?\nworkdir: [^\r\n]+\r?\nmodel: ([A-Za-z0-9._-]+)\r?\n/.exec(stderr);
+    if (banner) return { executable, model: banner[1], source: "exec_metadata" };
+  } else {
+    for (const line of stdout.split("\n")) {
+      try {
+        const event = JSON.parse(line) as Record<string, unknown> | null;
+        if (event && (event.type === "thread.started" || event.type === "turn.started") &&
+            typeof event.model === "string" && /^[A-Za-z0-9._-]+$/.test(event.model)) {
+          return { executable, model: event.model, source: "exec_metadata" };
+        }
+      } catch {
+        // Not a JSON event line.
+      }
     }
   }
-
   return { executable, source: "declared_unverified" };
-}
-
-function findModel(value: unknown): string | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const record = value as Record<string, unknown>;
-  if (typeof record.model === "string" && record.model.length > 0) return record.model;
-  for (const child of Object.values(record)) {
-    const found = findModel(child);
-    if (found) return found;
-  }
-  return undefined;
 }
