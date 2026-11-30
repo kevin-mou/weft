@@ -4,7 +4,7 @@
 
 ## 自动化测试
 
-`weft.test.ts` 包含核心逻辑、MCP、Worker 和并行审查的测试。从工程根目录运行 `npm test`。真实 CLI 集成测试的认证和启动方式见[工程 README](../README.md)。
+`weft.test.ts` 包含核心逻辑、MCP、Worker、并行审查与定向复审的测试。从工程根目录运行 `npm test`。真实 CLI 集成测试的认证和启动方式见[工程 README](../README.md)。
 
 ## 适配器与隔离探针
 

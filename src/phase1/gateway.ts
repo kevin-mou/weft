@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { artifactSchema, diffArtifact, resolutionSchema, retrySchema, submitSchema } from "./contract.js";
+import { artifactSchema, diffArtifact, rereviewSchema, resolutionSchema, retrySchema, submitSchema } from "./contract.js";
 import { Queue } from "./store.js";
 import { listProfiles } from "../phase2/catalog.js";
 
@@ -18,6 +18,10 @@ export async function gateway(workspace: string, state: string) {
     description: "Freeze a committed Git diff and enqueue independent review jobs.",
     inputSchema: submitSchema,
   }, (data) => reply(queue.submit(data)));
+  server.registerTool("weft.rereview", {
+    description: "Review a new diff against the findings of a completed review.",
+    inputSchema: rereviewSchema,
+  }, (data) => reply(queue.rereview(data)));
   server.registerTool("weft.get", {
     description: "Get a review session, jobs, results, aggregation, and advisory decision.",
     inputSchema: reviewId,
@@ -38,6 +42,7 @@ export async function gateway(workspace: string, state: string) {
     inputSchema: z.strictObject({}),
   }, () => reply({
     reviewers: ["claude", "codex"],
+    review_actions: ["review", "rereview"],
     review_modes: ["cross_review", "parallel_review"],
     profiles: listProfiles(),
     evidence_statuses: ["pass", "fail", "error", "skipped"],

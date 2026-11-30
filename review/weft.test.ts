@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, test } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { diffArtifact, freeze, normalizeResult, submitSchema } from "../src/phase1/contract.js";
+import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../src/phase1/contract.js";
 import { Queue, workerLock } from "../src/phase1/store.js";
 import { reviewProfile } from "../src/phase1/review.js";
 import { runProcess } from "../src/adapters/spawn.js";
@@ -110,6 +110,7 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
   const capabilities = await client.callTool({ name: "weft.get_capabilities", arguments: {} });
   expect(capabilities.structuredContent).toMatchObject({
     reviewers: ["claude", "codex"],
+    review_actions: ["review", "rereview"],
     review_modes: ["cross_review", "parallel_review"],
   });
   expect((capabilities.structuredContent as { profiles: unknown[] }).profiles).toHaveLength(2);
@@ -237,6 +238,106 @@ test.skipIf(!process.env.WEFT_LIVE_REVIEW)("parallel review session aggregates r
           break;
         }
         if (attempt === 244) throw new Error("Parallel review did not finish");
+        await delay(500);
+      }
+    } finally {
+      await query.close();
+    }
+  } finally {
+    worker.kill("SIGTERM");
+    await closed;
+  }
+}, 250_000);
+
+test.skipIf(!process.env.WEFT_LIVE_REVIEW)("live targeted re-review assesses a prior finding", async () => {
+  const { workspace, home, request } = fixture();
+  const cli = path.resolve("dist/src/cli.js");
+  const { createHash } = await import("node:crypto");
+  const state = path.join(home, ".weft", createHash("sha256").update(realpathSync(workspace)).digest("hex"));
+  const setup = new Queue(state, workspace);
+  let previousReviewId: string;
+  try {
+    const initial = setup.submit({ ...request, idempotency_key: "rereview-live-initial" });
+    previousReviewId = initial.review_id;
+    const claimed = setup.claim("setup")!;
+    const coverage = {
+      checked_criteria: claimed.input.criteria.map(({ id }) => id),
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    };
+    const result = normalizeResult(claimed.input, {
+      verdict: "fail", coverage, scope_note: "",
+      findings: [{
+        category: "correctness", rule_id: "correctness", severity: "major",
+        location: { path: "example.txt", start_line: 1, end_line: 1 },
+        title: "unexpected value", issue: "The value is not validated.",
+        suggestion: "validate the value",
+        evidence: [{ type: "source_reference" as const, reference: "example.txt:1" }],
+        confidence: "high" as const,
+      }],
+    });
+    setup.finish(claimed.job_id, claimed.attempt, "succeeded", null, result);
+  } finally {
+    setup.close();
+  }
+
+  writeFileSync(path.join(workspace, "example.txt"), "after\nfollow-up\n");
+  execFileSync("/usr/bin/git", ["-C", workspace, "commit", "-qam", "follow-up"], { stdio: "ignore" });
+  const target = execFileSync("/usr/bin/git", ["-C", workspace, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const artifact = {
+    type: "git_diff", base_revision: request.artifact.target_revision, target_revision: target,
+  };
+  const connect = async () => {
+    const client = new Client({ name: "weft-rereview", version: "1.0.0" });
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [cli, "gateway", workspace], env: { ...process.env, HOME: home },
+    }));
+    return client;
+  };
+  const client = await connect();
+  let reviewId: string;
+  try {
+    const response = await client.callTool({ name: "weft.rereview", arguments: {
+      previous_review_id: previousReviewId,
+      review_mode: "cross_review", generator: "claude", members: ["codex"],
+      artifact, idempotency_key: "rereview-live",
+    }});
+    reviewId = (response.structuredContent as { review_id: string }).review_id;
+    expect(response.structuredContent).toMatchObject({
+      review_type: "targeted_review", previous_review_id: previousReviewId,
+    });
+  } finally {
+    await client.close();
+  }
+
+  const worker = spawn(process.execPath, [cli, "worker", workspace], {
+    env: { ...process.env, HOME: home }, stdio: ["ignore", "ignore", "inherit"],
+  });
+  const closed = new Promise<void>((resolve) => worker.once("close", () => resolve()));
+  try {
+    await delay(1000);
+    const query = await connect();
+    try {
+      for (let attempt = 0; attempt < 245; attempt++) {
+        const { structuredContent } = await query.callTool({ name: "weft.get", arguments: { review_id: reviewId } });
+        const record = structuredContent as {
+          status: string;
+          result?: { prior_assessments?: Array<{ prior_finding_id: string; status: string }> };
+          decision?: { prior_resolution?: { total?: number } };
+        };
+        if (!["queued", "running"].includes(record.status)) {
+          expect(record.status).toBe("succeeded");
+          expect(record.result?.prior_assessments).toEqual([
+            expect.objectContaining({
+              prior_finding_id: "PF-1",
+              status: expect.stringMatching(/^(fixed|open|uncertain)$/),
+            }),
+          ]);
+          expect(record.decision?.prior_resolution?.total).toBe(1);
+          break;
+        }
+        if (attempt === 244) throw new Error("Targeted review did not finish");
         await delay(500);
       }
     } finally {
@@ -659,6 +760,55 @@ test("policy drives pass, verdict conflict, and incomplete decisions", () => {
     { job_id: "b", reviewer: "codex", status: "succeeded", result: clean },
   ]);
   expect(decide(cleanReview)).toMatchObject({ decision: "pass", reason_codes: ["NO_FINDINGS"] });
+  const priorFinding = (status: "fixed" | "open" | "uncertain" | "conflicted", verified = false) => ({
+    prior_finding_id: "PF-1",
+    status,
+    statuses: (status === "conflicted" ? ["fixed", "open"] : [status]) as Array<"fixed" | "open" | "uncertain">,
+    severity: "critical" as const,
+    verified,
+    title: "prior defect",
+    path: "example.txt",
+    refs: [],
+    assessments: [],
+  });
+  expect(decide({ ...cleanReview, prior_findings: [priorFinding("open")] })).toMatchObject({
+    decision: "require_review", reason_codes: ["PRIOR_CRITICAL_OPEN"],
+    prior_resolution: { total: 1, fixed: 0, open: 1, uncertain: 0, conflicted: 0 },
+  });
+  expect(decide({ ...cleanReview, prior_findings: [priorFinding("open", true)] })).toMatchObject({
+    decision: "block", reason_codes: ["PRIOR_CRITICAL_OPEN"],
+  });
+  expect(decide({ ...cleanReview, prior_findings: [priorFinding("conflicted")] })).toMatchObject({
+    decision: "require_review", reason_codes: ["PRIOR_CRITICAL_CONFLICT"],
+  });
+  expect(decide({ ...cleanReview, prior_findings: [priorFinding("fixed", true)] })).toMatchObject({
+    decision: "pass", reason_codes: ["NO_FINDINGS", "PRIOR_FINDINGS_FIXED"],
+  });
+
+  const previous: PreviousFinding = {
+    prior_finding_id: "PF-1", severity: "critical", category: "correctness",
+    rule_id: "correctness", title: "prior defect", issue: "prior defect", suggestion: "",
+    path: "example.txt", start_line: 1, end_line: 1,
+    evidence: [{ type: "source_reference", reference: "example.txt:1" }],
+    verified: false, refs: [{ job_id: "old", reviewer: "claude", finding_id: "F-1" }],
+  };
+  const priorAggregation = aggregate([
+    { job_id: "a", reviewer: "claude", status: "succeeded", result: { ...clean, prior_assessments: [{
+      prior_finding_id: "PF-1", status: "fixed", note: "", evidence: [{ type: "source_reference", reference: "example.txt:1" }],
+    }] } },
+    { job_id: "b", reviewer: "codex", status: "succeeded", result: { ...clean, prior_assessments: [{
+      prior_finding_id: "PF-1", status: "open", note: "", evidence: [],
+    }] } },
+  ], [previous]);
+  expect(priorAggregation.prior_findings).toEqual([
+    expect.objectContaining({
+      prior_finding_id: "PF-1", status: "conflicted", statuses: ["fixed", "open"],
+    }),
+  ]);
+  expect(decide(priorAggregation)).toMatchObject({
+    decision: "require_review", reason_codes: ["PRIOR_CRITICAL_CONFLICT"],
+    prior_resolution: { total: 1, conflicted: 1 },
+  });
   const evidence = (status: "pass" | "fail" | "error") => [{
     type: "type_check", status, tool: "tsc", version: "1.0",
     artifact_digest: "sha256:" + "0".repeat(64), executed_at: new Date().toISOString(),
@@ -787,6 +937,155 @@ test("human resolution verifies findings and retry requeues failed jobs", () => 
     expect(queue.get(retryHandle.review_id).status).toBe("succeeded");
     expect(queue.get(retryHandle.review_id).attempts.map(({ status }) => status))
       .toEqual(["failed", "succeeded"]);
+  } finally {
+    queue.close();
+  }
+}, 10_000);
+
+test("targeted re-review assesses prior findings and gates unresolved ones", () => {
+  const { workspace, state, request } = fixture();
+  const queue = new Queue(state, workspace);
+  try {
+    const initial = queue.submit({ ...request, idempotency_key: "initial" });
+    const first = queue.claim("w1")!;
+    const coverage = {
+      checked_criteria: first.input.criteria.map(({ id }) => id),
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    };
+    const initialResult = normalizeResult(first.input, {
+      verdict: "fail", coverage, scope_note: "",
+      findings: [{
+        category: "correctness", rule_id: "correctness", severity: "critical",
+        location: { path: "example.txt", start_line: 1, end_line: 1 },
+        title: "defect", issue: "defect", suggestion: "fix",
+        evidence: [{ type: "source_reference" as const, reference: "example.txt:1" }],
+        confidence: "high" as const,
+      }],
+    }) as { findings: Array<{ finding_id: string }> };
+    queue.finish(first.job_id, first.attempt, "succeeded", null, initialResult);
+    queue.resolve({
+      review_id: initial.review_id,
+      note: "confirmed",
+      verified_findings: [{ job_id: first.job_id, finding_id: initialResult.findings[0].finding_id }],
+    });
+
+    writeFileSync(path.join(workspace, "example.txt"), "after\nfixed\n");
+    execFileSync("/usr/bin/git", ["-C", workspace, "commit", "-qam", "fix"], { stdio: "ignore" });
+    const fixedRevision = execFileSync("/usr/bin/git", ["-C", workspace, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const artifact = {
+      type: "git_diff" as const,
+      base_revision: request.artifact.target_revision,
+      target_revision: fixedRevision,
+    };
+    const rereview = queue.rereview({
+      previous_review_id: initial.review_id,
+      review_mode: "cross_review", generator: "claude", members: ["codex"],
+      artifact, idempotency_key: "rereview-fixed",
+    });
+    expect(rereview).toMatchObject({
+      review_type: "targeted_review", previous_review_id: initial.review_id,
+    });
+    const second = queue.claim("w2")!;
+    expect(second.input.review_type).toBe("targeted_review");
+    expect(second.input.previous_review?.findings).toEqual([
+      expect.objectContaining({ prior_finding_id: "PF-1", severity: "critical", verified: true }),
+    ]);
+    const secondCoverage = {
+      checked_criteria: second.input.criteria.map(({ id }) => id),
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    };
+    const assessment = (
+      status: "fixed" | "open" | "uncertain",
+      evidence: Array<{ type: "source_reference"; reference: string }> = [],
+    ) => ({
+      prior_findings: [{ prior_finding_id: "PF-1", status, note: status, evidence }],
+    });
+    expect(() => normalizeResult(second.input, {
+      verdict: "pass", coverage: secondCoverage, findings: [], scope_note: "", prior_findings: [],
+    })).toThrow("must assess every prior finding");
+    expect(() => normalizeResult(second.input, {
+      verdict: "pass", coverage: secondCoverage, findings: [], scope_note: "", ...assessment("fixed"),
+    })).toThrow("requires source_reference evidence");
+    expect(() => normalizeResult(second.input, {
+      verdict: "pass", coverage: secondCoverage, findings: [], scope_note: "",
+      prior_findings: [{ prior_finding_id: "PF-2", status: "open", note: "", evidence: [] }],
+    })).toThrow("Unknown prior finding");
+    const fixedResult = normalizeResult(second.input, {
+      verdict: "pass", coverage: secondCoverage, findings: [], scope_note: "",
+      ...assessment("fixed", [{ type: "source_reference", reference: "example.txt:2" }]),
+    });
+    queue.finish(second.job_id, second.attempt, "succeeded", null, fixedResult);
+    const fixedDecision = queue.get(rereview.review_id).decision as {
+      decision: string;
+      reason_codes: string[];
+      prior_resolution: { fixed: number; open: number };
+    };
+    expect(fixedDecision).toMatchObject({
+      decision: "pass",
+      reason_codes: expect.arrayContaining(["NO_FINDINGS", "PRIOR_FINDINGS_FIXED"]),
+      prior_resolution: { fixed: 1, open: 0 },
+    });
+
+    const openReview = queue.rereview({
+      previous_review_id: initial.review_id,
+      review_mode: "cross_review", generator: "claude", members: ["codex"],
+      artifact, idempotency_key: "rereview-open",
+    });
+    const third = queue.claim("w3")!;
+    const openCoverage = {
+      checked_criteria: third.input.criteria.map(({ id }) => id),
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    };
+    const openResult = normalizeResult(third.input, {
+      verdict: "pass", coverage: openCoverage, findings: [], scope_note: "",
+      ...assessment("open"),
+    });
+    queue.finish(third.job_id, third.attempt, "succeeded", null, openResult);
+    expect(queue.get(openReview.review_id).decision).toMatchObject({
+      decision: "block",
+      reason_codes: expect.arrayContaining(["PRIOR_CRITICAL_OPEN"]),
+      prior_resolution: { open: 1 },
+    });
+
+    const chained = queue.rereview({
+      previous_review_id: openReview.review_id,
+      review_mode: "cross_review", generator: "claude", members: ["codex"],
+      artifact, idempotency_key: "rereview-chained",
+    });
+    const fourth = queue.claim("w4")!;
+    expect(fourth.input.previous_review?.review_id).toBe(openReview.review_id);
+    expect(fourth.input.previous_review?.findings).toEqual([
+      expect.objectContaining({ prior_finding_id: "PF-1", severity: "critical", verified: true }),
+    ]);
+    queue.cancel(chained.review_id);
+  } finally {
+    queue.close();
+  }
+}, 10_000);
+
+test("Phase 2 review tables gain the parent review column during migration", async () => {
+  const { workspace, state, request } = fixture();
+  const initial = new Queue(state, workspace);
+  const submitted = initial.submit(request);
+  initial.close();
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path.join(state, "queue.sqlite"));
+  db.exec("ALTER TABLE reviews DROP COLUMN parent_review_id");
+  db.close();
+
+  const queue = new Queue(state, workspace);
+  try {
+    expect(queue.get(submitted.review_id)).toMatchObject({
+      review_type: "code_review", previous_review_id: null,
+    });
   } finally {
     queue.close();
   }

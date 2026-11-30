@@ -2,8 +2,11 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { freeze, resolutionSchema, retrySchema, submitSchema, type ReviewInput, type Reviewer, type Submit } from "./contract.js";
-import { aggregate, type AggregationJob, type StoredResult } from "../phase2/aggregate.js";
+import {
+  freeze, resolutionSchema, rereviewSchema, retrySchema, submitSchema,
+  type PreviousFinding, type PreviousReview, type Rereview, type ReviewInput, type Reviewer, type Submit,
+} from "./contract.js";
+import { aggregate, type Aggregation, type AggregationJob, type StoredResult } from "../phase2/aggregate.js";
 import { decide } from "../phase2/policy.js";
 
 type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "timed_out";
@@ -29,6 +32,7 @@ interface ReviewRow {
   input: string;
   status: SessionStatus;
   decision: string | null;
+  parent_review_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -83,7 +87,7 @@ export function workerLock(state: string): DatabaseSync {
   }
 }
 
-function validateRequest(request: Submit) {
+function validateRequest(request: Pick<Submit, "review_mode" | "generator" | "members">) {
   if (new Set(request.members).size !== request.members.length) {
     throw new Error("Members must be distinct");
   }
@@ -94,6 +98,8 @@ function validateRequest(request: Submit) {
     throw new Error("parallel_review requires at least two distinct reviewers");
   }
 }
+
+type StoredRequest = Submit | (Omit<Rereview, "review_profile"> & { review_profile: string });
 
 export class Queue {
   private readonly db: DatabaseSync;
@@ -133,6 +139,7 @@ export class Queue {
           input TEXT NOT NULL,
           status TEXT NOT NULL,
           decision TEXT,
+          parent_review_id TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         );
@@ -159,6 +166,9 @@ export class Queue {
         );
         CREATE INDEX IF NOT EXISTS resolutions_review ON resolutions(review_id);
       `);
+      if (!this.columns("reviews").includes("parent_review_id")) {
+        this.db.exec("ALTER TABLE reviews ADD COLUMN parent_review_id TEXT");
+      }
       if (tables.has("reviews_v1")) this.migrateLegacy();
     });
   }
@@ -208,15 +218,18 @@ export class Queue {
     return this.db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(id) as unknown as JobRow | undefined;
   }
 
-  private relationship(request: Submit, reviewer: string): "same_tool" | "heterogeneous" {
+  private relationship(request: Pick<Submit, "generator">, reviewer: string): "same_tool" | "heterogeneous" {
     return reviewer === request.generator ? "same_tool" : "heterogeneous";
   }
 
   private handle(row: ReviewRow) {
     const request = JSON.parse(row.request) as Submit;
+    const input = JSON.parse(row.input) as ReviewInput;
     return {
       review_id: row.review_id,
       status: row.status,
+      review_type: input.review_type,
+      previous_review_id: row.parent_review_id ?? input.previous_review?.review_id ?? null,
       jobs: this.jobRows(row.review_id).map((job) => ({
         job_id: job.job_id,
         reviewer: job.reviewer,
@@ -226,46 +239,38 @@ export class Queue {
     };
   }
 
-  submit(value: unknown) {
-    const request = submitSchema.parse(value);
-    validateRequest(request);
-    const canonical = JSON.stringify(request);
-    const lookup = () => this.db.prepare("SELECT * FROM reviews WHERE key = ?")
-      .get(request.idempotency_key) as unknown as ReviewRow | undefined;
-    const replay = (row: ReviewRow) => {
-      if (row.request !== canonical) throw new Error("Idempotency key already used for a different request");
-      return { ...this.handle(row), poll_after_ms: 3000 };
-    };
-    const existing = lookup();
-    if (existing) return replay(existing);
+  private replayForKey(key: string, canonical: string) {
+    const row = this.db.prepare("SELECT * FROM reviews WHERE key = ?").get(key) as unknown as ReviewRow | undefined;
+    if (!row) return undefined;
+    if (row.request !== canonical) throw new Error("Idempotency key already used for a different request");
+    return { ...this.handle(row), poll_after_ms: 3000 };
+  }
 
-    let input: ReviewInput;
-    try {
-      input = freeze(this.workspace, request);
-    } catch (error) {
-      const concurrent = lookup();
-      if (concurrent) return replay(concurrent);
-      if ((error as NodeJS.ErrnoException | undefined)?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
-        throw new Error("The selected diff exceeds the 512 KiB review input limit");
-      }
-      throw error instanceof Error ? error : new Error(String(error));
-    }
+  private validateEvidence(input: ReviewInput) {
     for (const evidence of input.evidence) {
       if (evidence.artifact_digest !== input.artifact.content_digest) {
         throw new Error("Evidence artifact_digest does not match the frozen artifact");
       }
     }
+  }
 
+  private storeReview(
+    request: StoredRequest,
+    canonical: string,
+    input: ReviewInput,
+    members: Reviewer[],
+    parentReviewId: string | null,
+  ) {
     return this.transaction(() => {
-      const concurrent = lookup();
-      if (concurrent) return replay(concurrent);
+      const concurrent = this.replayForKey(request.idempotency_key, canonical);
+      if (concurrent) return concurrent;
       const id = randomUUID();
       const now = new Date().toISOString();
       this.db.prepare(`INSERT INTO reviews
-        (review_id, key, request, input, status, decision, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?)`)
-        .run(id, request.idempotency_key, canonical, JSON.stringify(input), now, now);
-      for (const reviewer of request.members) {
+        (review_id, key, request, input, status, decision, parent_review_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?, ?)`)
+        .run(id, request.idempotency_key, canonical, JSON.stringify(input), parentReviewId, now, now);
+      for (const reviewer of members) {
         this.db.prepare(`INSERT INTO jobs
           (job_id, review_id, reviewer, status, attempt_id, attempts, result, reason, created_at, updated_at)
           VALUES (?, ?, ?, 'queued', NULL, '[]', NULL, NULL, ?, ?)`)
@@ -273,6 +278,123 @@ export class Queue {
       }
       return { ...this.handle(this.reviewRow(id)!), poll_after_ms: 3000 };
     });
+  }
+
+  submit(value: unknown) {
+    const request = submitSchema.parse(value);
+    validateRequest(request);
+    const canonical = JSON.stringify(request);
+    const existing = this.replayForKey(request.idempotency_key, canonical);
+    if (existing) return existing;
+
+    let input: ReviewInput;
+    try {
+      input = freeze(this.workspace, request);
+    } catch (error) {
+      const concurrent = this.replayForKey(request.idempotency_key, canonical);
+      if (concurrent) return concurrent;
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        throw new Error("The selected diff exceeds the 512 KiB review input limit");
+      }
+      throw error instanceof Error ? error : new Error(String(error));
+    }
+    this.validateEvidence(input);
+    return this.storeReview(request, canonical, input, request.members, null);
+  }
+
+  rereview(value: unknown) {
+    const request = rereviewSchema.parse(value);
+    const previous = this.reviewRow(request.previous_review_id);
+    if (!previous) throw new Error("Unknown previous review ID");
+    if (previous.status === "queued" || previous.status === "running") {
+      throw new Error("Previous review has not completed");
+    }
+    if (previous.status === "cancelled") throw new Error("Cancelled reviews cannot be re-reviewed");
+    const previousJobs = this.jobRows(previous.review_id);
+    if (!previousJobs.some((job) => job.status === "succeeded" && job.result)) {
+      throw new Error("Previous review has no successful results");
+    }
+    const previousRequest = JSON.parse(previous.request) as StoredRequest;
+    const previousInput = JSON.parse(previous.input) as ReviewInput;
+    const reviewProfile = request.review_profile ?? previousInput.review_profile ?? "code_review";
+    const normalized = { ...request, review_profile: reviewProfile };
+    validateRequest(normalized);
+    const canonical = JSON.stringify(normalized);
+    const existing = this.replayForKey(request.idempotency_key, canonical);
+    if (existing) return existing;
+
+    const previousAggregation = aggregate(
+      previousJobs.map((job) => ({
+        job_id: job.job_id,
+        reviewer: job.reviewer,
+        status: job.status,
+        result: job.result ? JSON.parse(job.result) as StoredResult : null,
+      })),
+      previousInput.previous_review?.findings ?? [],
+    );
+    const priorReview: PreviousReview = {
+      review_id: previous.review_id,
+      review_mode: previousRequest.review_mode,
+      review_profile: previousInput.review_profile ?? "code_review",
+      artifact: previousRequest.artifact,
+      resolution: this.previousResolution(previous.review_id),
+      findings: this.collectPreviousFindings(previousAggregation, previousInput),
+    };
+
+    let input: ReviewInput;
+    try {
+      input = freeze(this.workspace, normalized, priorReview);
+    } catch (error) {
+      const concurrent = this.replayForKey(request.idempotency_key, canonical);
+      if (concurrent) return concurrent;
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        throw new Error("The selected diff exceeds the 512 KiB review input limit");
+      }
+      throw error instanceof Error ? error : new Error(String(error));
+    }
+    this.validateEvidence(input);
+    return this.storeReview(normalized, canonical, input, normalized.members, previous.review_id);
+  }
+
+  private previousResolution(reviewId: string): PreviousReview["resolution"] {
+    const resolution = this.latestResolution(reviewId) as { decision?: string | null; note?: string } | null;
+    return resolution ? { decision: resolution.decision ?? null, note: resolution.note ?? "" } : null;
+  }
+
+  private collectPreviousFindings(aggregation: Aggregation, previousInput: ReviewInput): PreviousFinding[] {
+    const current: PreviousFinding[] = aggregation.findings.map((finding) => ({
+      prior_finding_id: "",
+      severity: finding.severity,
+      category: finding.category,
+      rule_id: finding.rule_id,
+      title: finding.title,
+      issue: finding.issue,
+      suggestion: finding.suggestion,
+      path: finding.path,
+      start_line: finding.start_line,
+      end_line: finding.end_line,
+      evidence: finding.evidence,
+      verified: finding.verified,
+      refs: finding.refs,
+    }));
+    const seen = new Set(current.flatMap((finding) =>
+      finding.refs.map(({ job_id, finding_id }) => `${job_id}:${finding_id}`)));
+    const signature = (finding: PreviousFinding) =>
+      `${finding.rule_id ?? ""}|${finding.category}|${finding.path ?? ""}|${finding.title}`;
+    const signatures = new Set(current.map(signature));
+    const carried = (aggregation.prior_findings ?? [])
+      .filter((finding) => finding.status !== "fixed")
+      .map((finding) => previousInput.previous_review?.findings.find(
+        (prior) => prior.prior_finding_id === finding.prior_finding_id,
+      ))
+      .filter((finding): finding is PreviousFinding => Boolean(finding))
+      .filter((finding) =>
+        !finding.refs.every(({ job_id, finding_id }) => seen.has(`${job_id}:${finding_id}`)))
+      .filter((finding) => !signatures.has(signature(finding)));
+    return [...current, ...carried].map((finding, index) => ({
+      ...finding,
+      prior_finding_id: `PF-${index + 1}`,
+    }));
   }
 
   get(id: string) {
@@ -532,7 +654,7 @@ export class Queue {
         status: job.status,
         result: job.result ? JSON.parse(job.result) as StoredResult : null,
       }));
-      const aggregation = aggregate(aggregationJobs);
+      const aggregation = aggregate(aggregationJobs, input.previous_review?.findings ?? []);
       const advisory = decide(aggregation, input.evidence ?? []);
       const record: Record<string, unknown> = {
         ...advisory,

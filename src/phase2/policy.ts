@@ -1,5 +1,5 @@
 import type { Evidence } from "../phase1/contract.js";
-import type { Aggregation } from "./aggregate.js";
+import type { Aggregation, Severity } from "./aggregate.js";
 
 export type DecisionValue =
   | "pass"
@@ -17,6 +17,14 @@ export interface EvidenceSummary {
   errors: string[];
 }
 
+export interface PriorResolutionSummary {
+  total: number;
+  fixed: number;
+  open: number;
+  uncertain: number;
+  conflicted: number;
+}
+
 export interface Decision {
   decision: DecisionValue;
   enforcement_mode: "advisory";
@@ -24,6 +32,7 @@ export interface Decision {
   human_review_required: boolean;
   policy_version: "1.0";
   evidence?: EvidenceSummary;
+  prior_resolution?: PriorResolutionSummary;
 }
 
 function summarize(evidence: Evidence[]): EvidenceSummary | undefined {
@@ -39,7 +48,30 @@ function summarize(evidence: Evidence[]): EvidenceSummary | undefined {
 
 export function decide(aggregation: Aggregation, evidence: Evidence[] = []): Decision {
   const summary = summarize(evidence);
-  const base = { enforcement_mode: "advisory" as const, policy_version: "1.0" as const };
+  const prior = aggregation.prior_findings ?? [];
+  const priorResolution: PriorResolutionSummary | undefined = prior.length > 0 ? {
+    total: prior.length,
+    fixed: prior.filter((finding) => finding.status === "fixed").length,
+    open: prior.filter((finding) => finding.status === "open").length,
+    uncertain: prior.filter((finding) => finding.status === "uncertain").length,
+    conflicted: prior.filter((finding) => finding.status === "conflicted").length,
+  } : undefined;
+  const base = {
+    enforcement_mode: "advisory" as const,
+    policy_version: "1.0" as const,
+    ...(priorResolution ? { prior_resolution: priorResolution } : {}),
+  };
+  const unresolved = (severity: Severity) =>
+    prior.filter((finding) => finding.severity === severity && finding.status !== "fixed");
+  const priorReasons = (severity: Severity): string[] => {
+    const findings = unresolved(severity);
+    const codes = new Set<string>();
+    const prefix = `PRIOR_${severity.toUpperCase()}`;
+    if (findings.some((finding) => finding.status === "open")) codes.add(prefix + "_OPEN");
+    if (findings.some((finding) => finding.status === "uncertain")) codes.add(prefix + "_UNCERTAIN");
+    if (findings.some((finding) => finding.status === "conflicted")) codes.add(prefix + "_CONFLICT");
+    return [...codes];
+  };
 
   const finish = (decision: DecisionValue, reasons: string[], human: boolean): Decision => {
     let value = decision;
@@ -77,23 +109,38 @@ export function decide(aggregation: Aggregation, evidence: Evidence[] = []): Dec
   }
 
   const critical = aggregation.findings.filter((finding) => finding.severity === "critical");
-  if (critical.length > 0) {
-    const verified = critical.some((finding) => finding.verified);
-    const reasons = [verified ? "VERIFIED_CRITICAL_FINDING" : "UNVERIFIED_CRITICAL_FINDING"];
+  const priorCritical = unresolved("critical");
+  if (critical.length > 0 || priorCritical.length > 0) {
+    const verified = critical.some((finding) => finding.verified) || priorCritical.some((finding) => finding.verified);
+    const reasons: string[] = [];
+    if (critical.length > 0) {
+      reasons.push(critical.some((finding) => finding.verified)
+        ? "VERIFIED_CRITICAL_FINDING" : "UNVERIFIED_CRITICAL_FINDING");
+    }
+    reasons.push(...priorReasons("critical"));
     if (aggregation.coverage_gap) reasons.push("COVERAGE_GAP");
     return finish(verified ? "block" : "require_review", reasons, true);
   }
 
   const major = aggregation.findings.filter((finding) => finding.severity === "major");
-  if (major.length > 0) {
-    const verified = major.some((finding) => finding.verified);
-    const reasons = [verified ? "VERIFIED_MAJOR_FINDING" : "UNVERIFIED_MAJOR_FINDING"];
+  const priorMajor = unresolved("major");
+  if (major.length > 0 || priorMajor.length > 0) {
+    const verified = major.some((finding) => finding.verified) || priorMajor.some((finding) => finding.verified);
+    const reasons: string[] = [];
+    if (major.length > 0) {
+      reasons.push(major.some((finding) => finding.verified)
+        ? "VERIFIED_MAJOR_FINDING" : "UNVERIFIED_MAJOR_FINDING");
+    }
+    reasons.push(...priorReasons("major"));
     if (aggregation.coverage_gap) reasons.push("COVERAGE_GAP");
     return finish(verified ? "require_review" : "warn", reasons, verified);
   }
 
-  if (aggregation.findings.length > 0) {
-    const reasons = ["MINOR_FINDINGS"];
+  const priorMinor = unresolved("minor");
+  if (aggregation.findings.length > 0 || priorMinor.length > 0) {
+    const reasons: string[] = [];
+    if (aggregation.findings.length > 0) reasons.push("MINOR_FINDINGS");
+    reasons.push(...priorReasons("minor"));
     if (aggregation.coverage_gap) reasons.push("COVERAGE_GAP");
     return finish("pass_with_notes", reasons, false);
   }
@@ -109,6 +156,7 @@ export function decide(aggregation: Aggregation, evidence: Evidence[] = []): Dec
   }
 
   const reasons = ["NO_FINDINGS"];
+  if (prior.length > 0) reasons.push("PRIOR_FINDINGS_FIXED");
   if (aggregation.coverage_gap) reasons.push("COVERAGE_GAP");
   return finish("pass", reasons, false);
 }

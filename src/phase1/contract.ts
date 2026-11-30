@@ -5,6 +5,7 @@ import { criteriaProfile } from "../phase2/catalog.js";
 
 export const reviewerSchema = z.enum(["claude", "codex"]);
 export type Reviewer = z.infer<typeof reviewerSchema>;
+export const severitySchema = z.enum(["critical", "major", "minor"]);
 const revision = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i).transform((value) => value.toLowerCase());
 export const artifactSchema = z.strictObject({
   type: z.literal("git_diff"),
@@ -21,18 +22,55 @@ export const evidenceSchema = z.strictObject({
   details: z.string().max(4000).optional(),
 });
 export type Evidence = z.infer<typeof evidenceSchema>;
-export const submitSchema = z.strictObject({
-  action: z.literal("review"),
-  review_mode: z.enum(["cross_review", "parallel_review"]),
+const reviewModeSchema = z.enum(["cross_review", "parallel_review"]);
+const baseReviewFields = {
+  review_mode: reviewModeSchema,
   generator: reviewerSchema,
   members: z.array(reviewerSchema).min(1).max(2),
   artifact: artifactSchema,
-  review_profile: z.string().min(1).max(100).default("code_review"),
   requirements: z.array(z.string().max(4000)).max(20).default([]),
   constraints: z.array(z.string().max(4000)).max(20).default([]),
   evidence: z.array(evidenceSchema).max(20).default([]),
   idempotency_key: z.string().min(1).max(200),
+};
+export const submitSchema = z.strictObject({
+  action: z.literal("review"),
+  review_profile: z.string().min(1).max(100).default("code_review"),
+  ...baseReviewFields,
 });
+export const rereviewSchema = z.strictObject({
+  previous_review_id: z.uuid(),
+  review_profile: z.string().min(1).max(100).optional(),
+  ...baseReviewFields,
+});
+export type Submit = z.infer<typeof submitSchema>;
+export type Rereview = z.infer<typeof rereviewSchema>;
+export type ReviewMode = z.infer<typeof reviewModeSchema>;
+export type Severity = z.infer<typeof severitySchema>;
+export type PreviousFindingRef = { job_id: string; reviewer: string; finding_id: string };
+export interface PreviousFinding {
+  prior_finding_id: string;
+  severity: Severity;
+  category: string;
+  rule_id: string | null;
+  title: string;
+  issue: string;
+  suggestion: string;
+  path: string | null;
+  start_line: number | null;
+  end_line: number | null;
+  evidence: Array<{ type: "source_reference"; reference: string }>;
+  verified: boolean;
+  refs: PreviousFindingRef[];
+}
+export interface PreviousReview {
+  review_id: string;
+  review_mode: ReviewMode;
+  review_profile: string;
+  artifact: Submit["artifact"];
+  resolution: { decision: string | null; note: string } | null;
+  findings: PreviousFinding[];
+}
 export const resolutionSchema = z.strictObject({
   review_id: z.uuid(),
   decision: z.enum(["pass", "pass_with_notes", "warn", "require_review", "block"]).optional(),
@@ -49,7 +87,6 @@ export const retrySchema = z.strictObject({
 export type Resolution = z.infer<typeof resolutionSchema>;
 export type Retry = z.infer<typeof retrySchema>;
 
-export type Submit = z.infer<typeof submitSchema>;
 const digest = (text: string) => "sha256:" + createHash("sha256").update(text).digest("hex");
 
 function git(workspace: string, args: string[], maxBuffer = 512 * 1024): string {
@@ -74,12 +111,20 @@ export function diffArtifact(workspace: string, artifact: Submit["artifact"]) {
   return { content, content_digest: digest(content) };
 }
 
-export function freeze(workspace: string, request: Submit) {
+type FreezeRequest = {
+  artifact: Submit["artifact"];
+  review_profile: string;
+  requirements: string[];
+  constraints: string[];
+  evidence: Evidence[];
+};
+
+export function freeze(workspace: string, request: FreezeRequest, previous?: PreviousReview) {
   const profile = criteriaProfile(request.review_profile);
   const artifact = diffArtifact(workspace, request.artifact);
   return {
     schema_version: "1.0",
-    review_type: "code_review",
+    review_type: previous ? "targeted_review" : "code_review",
     review_profile: request.review_profile,
     requirements: request.requirements,
     constraints: request.constraints,
@@ -90,6 +135,7 @@ export function freeze(workspace: string, request: Submit) {
       content: artifact.content,
     },
     evidence: request.evidence,
+    ...(previous ? { previous_review: previous } : {}),
     criteria: profile.criteria,
     criteria_version: profile.version,
     criteria_digest: digest(JSON.stringify(profile.criteria)),
@@ -102,14 +148,18 @@ const location = z.strictObject({
   start_line: z.number().int().positive().nullable(),
   end_line: z.number().int().positive().nullable(),
 });
+const sourceReferenceSchema = z.strictObject({
+  type: z.literal("source_reference"),
+  reference: z.string().min(1),
+});
 const finding = z.strictObject({
   category: z.string().min(1),
   rule_id: z.string().nullable(),
-  severity: z.enum(["critical", "major", "minor"]),
+  severity: severitySchema,
   location: location.nullable(),
   title: z.string().min(1),
   issue: z.string().min(1),
-  evidence: z.array(z.strictObject({ type: z.literal("source_reference"), reference: z.string().min(1) })).min(1),
+  evidence: z.array(sourceReferenceSchema).min(1),
   confidence: z.enum(["high", "medium", "low"]),
   suggestion: z.string(),
 });
@@ -123,6 +173,15 @@ export const resultSchema = z.strictObject({
   }),
   findings: z.array(finding),
   scope_note: z.string(),
+});
+const priorAssessmentSchema = z.strictObject({
+  prior_finding_id: z.string().min(1).max(100),
+  status: z.enum(["fixed", "open", "uncertain"]),
+  note: z.string().max(2000).default(""),
+  evidence: z.array(sourceReferenceSchema).max(10).default([]),
+});
+export const rereviewResultSchema = resultSchema.extend({
+  prior_findings: z.array(priorAssessmentSchema).default([]),
 });
 
 // Git C-quotes unusual paths and emits UTF-8 bytes as octal escapes.
@@ -138,7 +197,29 @@ function patchPath(header: string): string {
 }
 
 export function normalizeResult(input: ReviewInput, output: unknown) {
-  const result = resultSchema.parse(output);
+  const targeted = input.review_type === "targeted_review";
+  const parsed = targeted ? rereviewResultSchema.parse(output) : resultSchema.parse(output);
+  const { prior_findings: rawPriorFindings = [], ...result } = parsed as z.infer<typeof rereviewResultSchema>;
+  if (targeted) {
+    const expected = input.previous_review?.findings ?? [];
+    const expectedIds = new Set(expected.map(({ prior_finding_id }) => prior_finding_id));
+    const seen = new Set<string>();
+    for (const assessment of rawPriorFindings) {
+      if (!expectedIds.has(assessment.prior_finding_id)) {
+        throw new Error(`Unknown prior finding: ${assessment.prior_finding_id}`);
+      }
+      if (seen.has(assessment.prior_finding_id)) {
+        throw new Error(`Duplicate prior finding assessment: ${assessment.prior_finding_id}`);
+      }
+      if (assessment.status === "fixed" && assessment.evidence.length === 0) {
+        throw new Error(`A fixed prior finding requires source_reference evidence: ${assessment.prior_finding_id}`);
+      }
+      seen.add(assessment.prior_finding_id);
+    }
+    if (seen.size !== expectedIds.size) {
+      throw new Error("A targeted review must assess every prior finding");
+    }
+  }
   const paths = new Map<string, Array<[number, number]>>();
   let current: Array<[number, number]> | undefined;
   let previousPath: string | undefined;
@@ -195,6 +276,7 @@ export function normalizeResult(input: ReviewInput, output: unknown) {
     verdict: insufficient ? "inconclusive" : result.verdict,
     verdict_raw: result.verdict,
     reason_codes: insufficient ? ["INSUFFICIENT_COVERAGE"] : [],
+    ...(targeted ? { prior_assessments: rawPriorFindings } : {}),
     coverage: {
       ...result.coverage,
       checked_criteria: checked,

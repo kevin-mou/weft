@@ -40,7 +40,7 @@ v0.2 不是对讨论稿 v0.1 的增量补丁，而是按评审意见对基础架
 | 3 | 单进程 + SQLite，接受会话级生命周期 | **Gateway + 单例 Worker**，通过 SQLite 交接并恢复任务 | P0 架构 |
 | 4 | 共识程度决定门禁 | **Verification 独立成维度**，共识只影响呈现优先级，不决定真实性 | P0 语义 |
 | 5 | 安全列为后续增强 | **审查适配器通过隔离实测后接入真实项目** | P0 安全 |
-| 6 | 接口以 `submit_review` 为中心 | **`weft.submit`**，首版固定为单审查者的跨模型审查 | 接口 |
+| 6 | 接口以 `submit_review` 为中心 | **`weft.submit`**，首版固定为单审查者的跨模型审查；Phase 2 增加 `parallel_review` | 接口 |
 
 命名统一：全文使用 **Weft**，不再出现「Bridge MCP Server」。接口从 `submit_review` 收敛为 `weft.submit`，首版仅接受 `action=review`。
 
@@ -62,7 +62,7 @@ v0.2 不是对讨论稿 v0.1 的增量补丁，而是按评审意见对基础架
 | **Parallel Review** | 同一 Artifact 快照、同一 Criteria，多审查者独立审查 | 可做共识/分歧分类 |
 | **Proposal Comparison** | 多个独立提案的方案比较 | 不是同一产物的共识，走比较规则，不套用并行聚合 |
 
-v0.1 交付 Cross Review，每次由一个异构模型审查；Phase 2 增加 Parallel Review，两个审查者共享同一冻结输入。Proposal Comparison 随后续用例推进。
+v0.1 交付 Cross Review，每次由一个异构模型审查；Phase 2 增加 Parallel Review，两个审查者共享同一冻结输入；Phase 3 增加 Targeted Re-review，对上一次审查的发现做定向复核。Proposal Comparison 随后续用例推进。
 
 ---
 
@@ -120,7 +120,8 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 ```json
 {
   "schema_version": "1.0",
-  "review_type": "code_review | architecture_review | ...",
+  "review_type": "code_review | targeted_review",
+  "review_profile": "code_review",
   "requirements": ["..."],
   "constraints": ["..."],
   "artifact": {
@@ -129,14 +130,47 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
     "content_digest": "sha256:...",
     "content": "..."
   },
-  "evidence": [],
+  "evidence": [
+    {
+      "type": "type_check",
+      "status": "pass",
+      "tool": "tsc",
+      "version": "5.9",
+      "artifact_digest": "sha256:...",
+      "executed_at": "2026-11-30T00:00:00Z"
+    }
+  ],
+  "previous_review": {
+    "review_id": "rev_prev",
+    "review_mode": "cross_review",
+    "review_profile": "code_review",
+    "artifact": { "type": "git_diff", "base_revision": "...", "target_revision": "..." },
+    "resolution": { "decision": "require_review", "note": "..." },
+    "findings": [
+      {
+        "prior_finding_id": "PF-1",
+        "severity": "critical",
+        "category": "security",
+        "rule_id": "SEC.INPUT_VALIDATION",
+        "title": "...",
+        "issue": "...",
+        "suggestion": "...",
+        "path": "src/task_service.py",
+        "start_line": 120,
+        "end_line": 128,
+        "evidence": [{ "type": "source_reference", "reference": "src/task_service.py:120" }],
+        "verified": true,
+        "refs": [{ "job_id": "job_prev", "reviewer": "codex", "finding_id": "F-1" }]
+      }
+    ]
+  },
   "criteria": [{"id": "correctness", "text": "核对变更是否满足已声明的需求"}],
   "criteria_version": "criteria-v1.3",
   "criteria_digest": "sha256:..."
 }
 ```
 
-提交成功前冻结完整 ReviewInput，包括实际 diff、规则文本及其内容指纹。证据字段首版为空，Phase 2 接入外部证据。
+提交成功前冻结完整 ReviewInput，包括实际 diff、规则文本及其内容指纹。证据由调用方提交并与 diff 摘要关联；`previous_review` 仅在定向复审时出现，保存上一次审查的 finding、人工裁决摘要与原始 artifact revisions。
 
 ### 5.2 隔离规则
 
@@ -152,14 +186,17 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 | 工具 | 用途 |
 |---|---|
 | `weft.submit` | 创建审查会话，冻结输入、profile 与证据（cross / parallel） |
+| `weft.rereview` | 对已完成审查的新 diff 做定向复审，逐条判定旧发现 |
 | `weft.get` | 获取会话、Job、结果、聚合与决策 |
 | `weft.cancel` | 取消所有未完成 Job |
 | `weft.digest` | 计算冻结 diff 摘要与大小，用于证据关联 |
-| `weft.get_capabilities` | 列出审查者、审查模式、profiles 与证据状态 |
+| `weft.get_capabilities` | 列出审查者、审查动作、模式、profiles 与证据状态 |
 | `weft.submit_resolution` | 记录人工裁决，并可验证 finding |
 | `weft.retry` | 对失败/超时 Job 发起新 Attempt |
 
 当前接受 `action=review`、`review_mode=cross_review|parallel_review`、`artifact.type=git_diff`。`generator` 必填；`cross_review` 要求一个与生成方不同的审查者，`parallel_review` 要求两个不同审查者（生成方可参与，Job 标注 `same_tool` / `heterogeneous`）。调用方先将待审修改提交到 Git，再以 base 和 target 的完整 commit SHA 送审。Gateway 验证两者均为指定 workspace 中可解析的 commit，并生成及冻结这两个 commit 之间的 diff。未提交的修改不在首版送审范围内。`weft.digest` 可在提交前取得 `content_digest`；`weft.submit` 的 evidence 必须引用该摘要。workspace 由 Gateway 启动配置指定。
+
+`weft.rereview` 新增 `previous_review_id`，复用 `review_mode`、`generator`、`members`、`artifact`、`review_profile`、`evidence` 与 `idempotency_key`；省略 `review_profile` 时继承上一次审查。它冻结新 diff 与上一次的 finding 清单，要求每个审查者逐条返回 `fixed` / `open` / `uncertain` 判断，并把未解决的旧发现纳入门禁。上一次审查必须已结束、未取消且至少有一个成功 Job；新 diff 通常以上一次 `target_revision` 为 base。
 
 ```json
 {
@@ -244,6 +281,14 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
     }
   ],
   "scope_note": "...",
+  "prior_assessments": [
+    {
+      "prior_finding_id": "PF-1",
+      "status": "fixed | open | uncertain",
+      "note": "...",
+      "evidence": [{ "type": "source_reference", "reference": "example.txt:42" }]
+    }
+  ],
   "reviewer_identity": {
     "reviewer": "claude",
     "provider": "cc-switch",
@@ -259,6 +304,8 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 }
 ```
 
+普通审查结果不含 `prior_assessments`；定向复审的 Job 结果额外包含该字段，逐条记录对上一次 finding 的判断。
+
 ### 7.2 关键约束
 
 - 符合 schema 的 `pass` 可以返回 `findings: []`。空输出、非法 JSON 或缺少必填字段记为执行失败。
@@ -269,6 +316,7 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 - **`reviewer_identity.source` 必须显式**：`exec_metadata` 表示从执行元数据获取；`declared_unverified` 表示无法获取、由调用方声明。Phase 0 需实测 `codex exec` / `claude -p` 能否稳定返回模型版本。
 - **代理路由时的身份记录**：经 cc-switch 等 Anthropic 兼容代理路由时，CLI 元数据可能报告模型别名（如 `claude-sonnet-5`），实际路由模型以提供商配置为准；结果同时记录 `reviewer`（审查工具）、`provider`（实际厂商或路由来源）、`provider_route.source`、`base_url_host`、`model_map` 与 `settings_path`，但不记录令牌；无代理路由时省略 `provider_route`。
 - **`rule_id` 允许为 null**，v0.1 模型可能编造；Phase 2 中，null 时聚合降级为 `category + location_overlap` 候选匹配，并标注匹配置信等级。
+- **定向复审的旧发现评估**：模型必须为 `previous_review.findings` 中每个 `prior_finding_id` 返回恰好一条 `fixed` / `open` / `uncertain` 判断；`fixed` 必须附至少一条 `source_reference` 证据，否则结果无效。Server 把判断规范化为 `prior_assessments`；同一旧发现在多个 Job 中全部 `fixed` 才算已修复，全部 `open` 才算仍存在，其余（包括审查者分歧）以 `uncertain` / `conflicted` 呈现并进入门禁。
 
 ---
 
@@ -326,6 +374,9 @@ Phase 2 聚合匹配键：`artifact_id + rule_id/category + location_overlap`。
 | 审查方直接冲突 | `require_review` |
 | 必要审查失败/超时/空审查 | `incomplete` |
 | 必要的确定性检查失败 | `block` 或 `require_review` |
+| 旧发现为已验证 critical 且未确认修复 | `block` |
+| 旧 critical 仍存在、无法确认或复审冲突 | `require_review` |
+| 旧 major 仍存在 | `warn`（已验证时 `require_review`） |
 
 ### 9.3 Decision 输出
 
@@ -335,11 +386,12 @@ Phase 2 聚合匹配键：`artifact_id + rule_id/category + location_overlap`。
   "enforcement_mode": "advisory",
   "reason_codes": ["UNVERIFIED_CRITICAL_FINDING"],
   "human_review_required": true,
-  "policy_version": "1.0"
+  "policy_version": "1.0",
+  "prior_resolution": { "total": 1, "fixed": 0, "open": 1, "uncertain": 0, "conflicted": 0 }
 }
 ```
 
-**门禁建议与执行模式分离**，未来接入 CI/CD 只调整 enforcement_mode 与外部执行方，不改结果结构。首次交付门禁时，`block` 表示建议。Phase 2 首批实现已输出 `decision`、`reason_codes` 与聚合结果；`verified` 维度等待人工裁决工具。
+**门禁建议与执行模式分离**，未来接入 CI/CD 只调整 enforcement_mode 与外部执行方，不改结果结构。首次交付门禁时，`block` 表示建议。Phase 2 已实现聚合、证据门禁、人工裁决与 `final_decision`；Phase 3 定向复审增加 `prior_resolution`，以及 `PRIOR_CRITICAL_OPEN` / `PRIOR_MAJOR_OPEN` / `PRIOR_*_UNCERTAIN` / `PRIOR_*_CONFLICT` 等原因码。
 
 ---
 
@@ -398,7 +450,7 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 可选 `code_review` �
 
 ## 13. 数据模型
 
-使用 SQLite 保存冻结输入、Session 与 Job 两层。`reviews` 保存 review ID、幂等键及规范化请求、冻结输入 JSON（含 profile 与证据）、Session 状态（`queued` / `running` / Job 终态；混合终态为 `incomplete`）、聚合与 advisory 决策 JSON、时间戳；`jobs` 保存 job ID、review ID、审查者、Job 状态、当前 Attempt ID、Attempt 历史（含子进程组 ID、进程启动时间与 Worker 实例标识）、结果 JSON、失败原因与时间戳；`resolutions` 保存人工裁决、备注、已验证 finding 引用与时间。finding 随 Job 结果保存；`reviewer_identity` 记录审查工具、提供商、模型与路由元数据。提交时冻结输入；Job 完成、取消、超时与恢复按第 4 节的事务约束更新；所有 Job 进入终态后生成聚合与决策。旧版单表数据库在 Gateway/Worker 启动时迁移为 Session/Job 两表。首版 Attempt 历史仍存于 Job JSON，独立 Attempt 表与语义聚合随后续迭代增加。
+使用 SQLite 保存冻结输入、Session 与 Job 两层。`reviews` 保存 review ID、幂等键及规范化请求、冻结输入 JSON（含 profile、证据与定向复审上下文）、Session 状态（`queued` / `running` / Job 终态；混合终态为 `incomplete`）、聚合与 advisory 决策 JSON、`parent_review_id`、时间戳；`jobs` 保存 job ID、review ID、审查者、Job 状态、当前 Attempt ID、Attempt 历史（含子进程组 ID、进程启动时间与 Worker 实例标识）、结果 JSON、失败原因与时间戳；`resolutions` 保存人工裁决、备注、已验证 finding 引用与时间。finding 随 Job 结果保存；定向复审的逐条旧发现判断保存在 Job 结果的 `prior_assessments`，跨审查者汇总保存在聚合的 `prior_findings`；`reviewer_identity` 记录审查工具、提供商、模型与路由元数据。提交时冻结输入；Job 完成、取消、超时与恢复按第 4 节的事务约束更新；所有 Job 进入终态后生成聚合与决策。旧版单表数据库在 Gateway/Worker 启动时迁移为 Session/Job 两表；缺少 `parent_review_id` 的旧库在原表上补列。首版 Attempt 历史仍存于 Job JSON，独立 Attempt 表与语义聚合随后续迭代增加。
 
 ---
 
@@ -473,7 +525,15 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 可选 `code_review` �
 
 ### Phase 3 — 高级协作
 
-根据实际场景评估提案比较、定向复审、版本 diff、CI 集成和质量运营。
+**定向复审（2026-11-30）**。新增 `weft.rereview`，在已完成审查的基础上复核新版本：
+
+- 新会话保存 `parent_review_id`，冻结新 diff、上一次审查的 finding 清单与人工裁决摘要；省略 `review_profile` 时继承上一次。
+- 每个审查者必须逐条返回旧发现的 `fixed` / `open` / `uncertain` 判断；`fixed` 必须附 `source_reference` 证据，缺项、未知 ID 或重复 ID 使结果无效。
+- 跨审查者汇总为 `fixed` / `open` / `uncertain` / `conflicted`，Decision 输出 `prior_resolution` 计数与 `PRIOR_*` 原因码；已验证 critical 未修复建议 `block`，未解决 critical 建议 `require_review`，未解决 major 建议 `warn`。
+- 连续定向复审会携带上一轮未修复的旧发现，避免在版本迭代中丢失未解决问题。
+- 默认测试覆盖旧发现固定/仍存在、证据校验、缺失判断、门禁升级与 profile 继承；live 套件继续验证两个真实适配器的常规与并行路径。
+
+**尚未交付（Phase 3 后续）**：提案比较、独立版本 diff 视图、CI 集成与质量运营；语义相似度匹配与基准样例扩充继续作为质量改进项。
 
 ---
 
@@ -502,7 +562,7 @@ v0.1 用 Phase 0 的两份样例做冒烟验证。双审调研以新增有效发
 
 | # | 风险/问题 | 当前处理 | 状态 |
 |---|---|---|---|
-| 1 | 共识幻觉（共享偏差） | Verification 独立维度 + 证据锚点 + 基准集 | 已设计，Phase 2 实现待实测 |
+| 1 | 共识幻觉（共享偏差） | Verification 独立维度 + 证据锚点 + 基准集 | 已实现；基准集待扩充 |
 | 2 | 审查方空转 | Coverage 机械校验 + ABSTAIN + Invalid Review Rate | 已设计，v0.1 部分实现 |
 | 3 | 白名单不能防自由文本注入 | 文档诚实声明 + 子进程权限限制 | 已知限制 |
 | 4 | Worker 运维复杂度（日志、启动、恢复） | 显式启动独立 Worker + 进程锁 + 重启恢复 | Phase 1 验收 |
@@ -517,7 +577,7 @@ v0.1 用 Phase 0 的两份样例做冒烟验证。双审调研以新增有效发
 ## 17. 首版实施取舍
 
 1. 用户显式启动独立 Worker，首版支持单 workspace。
-2. `submit` 只开放单审查者的跨模型审查。
+2. `submit` 首版只开放单审查者的跨模型审查；Phase 2 增加并行审查与聚合，Phase 3 增加定向复审。
 3. 适配器通过隔离实测后接入真实项目。
 4. Phase 0 建立两个冒烟样例，双向链路验收后做一次双独立审查比对，Phase 2 按实际问题扩充基准集。
 
@@ -525,4 +585,4 @@ v0.1 用 Phase 0 的两份样例做冒烟验证。双审调研以新增有效发
 
 ## 18. 下一步
 
-Phase 0 完成（见第 14 节与 `review/report`）：必测项 20/20 PASS，两个适配器均通过第 10 节验收。下一步进入 Phase 1，交付 MCP Gateway、单例 Worker 与 SQLite 任务存储。
+Phase 0、Phase 1 与 Phase 2 已完成，Phase 3 已开始交付定向复审。下一步根据实际使用反馈评估提案比较、版本差异视图、CI 集成与质量运营，并继续扩充基准样例。

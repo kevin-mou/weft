@@ -1,3 +1,5 @@
+import type { PreviousFinding } from "../phase1/contract.js";
+
 export type Severity = "critical" | "major" | "minor";
 
 export interface StoredFinding {
@@ -14,7 +16,16 @@ export interface StoredFinding {
   title: string;
   issue?: string;
   confidence?: "high" | "medium" | "low";
+  suggestion?: string;
+  evidence?: Array<{ type: "source_reference"; reference: string }>;
   verification_status?: string;
+}
+
+export interface PriorAssessment {
+  prior_finding_id: string;
+  status: "fixed" | "open" | "uncertain";
+  note: string;
+  evidence: Array<{ type: "source_reference"; reference: string }>;
 }
 
 export interface StoredResult {
@@ -26,6 +37,7 @@ export interface StoredResult {
     limitations: string[];
   };
   findings: StoredFinding[];
+  prior_assessments?: PriorAssessment[];
 }
 
 export interface AggregationJob {
@@ -46,11 +58,37 @@ export interface AggregatedFinding {
   match: "rule_id" | "category_location" | null;
   artifact_id: string | null;
   path: string | null;
+  start_line: number | null;
+  end_line: number | null;
+  category: string;
+  rule_id: string | null;
   severity: Severity;
   severities: Severity[];
   verified: boolean;
   title: string;
+  issue: string;
+  suggestion: string;
+  evidence: Array<{ type: "source_reference"; reference: string }>;
   refs: FindingRef[];
+}
+
+export interface PriorAssessmentView {
+  job_id: string;
+  reviewer: string;
+  status: PriorAssessment["status"];
+  note: string;
+}
+
+export interface PriorFindingSummary {
+  prior_finding_id: string;
+  status: "fixed" | "open" | "uncertain" | "conflicted";
+  statuses: Array<PriorAssessment["status"]>;
+  severity: Severity;
+  verified: boolean;
+  title: string;
+  path: string | null;
+  refs: PreviousFinding["refs"];
+  assessments: PriorAssessmentView[];
 }
 
 export interface AggregationJobView {
@@ -63,6 +101,7 @@ export interface AggregationJobView {
 export interface Aggregation {
   jobs: AggregationJobView[];
   findings: AggregatedFinding[];
+  prior_findings?: PriorFindingSummary[];
   invalid_jobs: string[];
   verdict_conflict: boolean;
   coverage_gap: boolean;
@@ -98,16 +137,24 @@ function finalizeGroup(entries: Entry[], match: "rule_id" | "category_location" 
   const jobs = new Set(entries.map((entry) => entry.jobId));
   const severity = severities.reduce((best, current) =>
     SEVERITY_ORDER[current] > SEVERITY_ORDER[best] ? current : best, severities[0]);
+  const representative = entries[0].finding;
   const located = entries.find((entry) => entry.finding.location);
   return {
     type: jobs.size > 1 ? (severities.length > 1 ? "SEVERITY_CONFLICT" : "CONSENSUS") : "UNILATERAL",
     match: jobs.size > 1 ? match : null,
     artifact_id: located?.finding.location?.artifact_id ?? null,
     path: located?.finding.location?.path ?? null,
+    start_line: located?.finding.location?.start_line ?? null,
+    end_line: located?.finding.location?.end_line ?? null,
+    category: representative.category,
+    rule_id: representative.rule_id,
     severity,
     severities,
     verified: entries.some((entry) => entry.finding.verification_status === "verified"),
-    title: entries[0].finding.title,
+    title: representative.title,
+    issue: representative.issue ?? "",
+    suggestion: representative.suggestion ?? "",
+    evidence: representative.evidence ?? [],
     refs: entries.map((entry) => ({
       job_id: entry.jobId,
       reviewer: entry.reviewer,
@@ -116,7 +163,7 @@ function finalizeGroup(entries: Entry[], match: "rule_id" | "category_location" 
   };
 }
 
-export function aggregate(jobs: AggregationJob[]): Aggregation {
+export function aggregate(jobs: AggregationJob[], previousFindings: PreviousFinding[] = []): Aggregation {
   const entries: Entry[] = [];
   for (const job of jobs) {
     if (job.status !== "succeeded" || !job.result) continue;
@@ -174,6 +221,37 @@ export function aggregate(jobs: AggregationJob[]): Aggregation {
     checked: [...job.result!.coverage.checked_criteria].sort(),
     inspected: [...job.result!.coverage.inspected_artifacts].sort(),
   }));
+  const priorSummaries: PriorFindingSummary[] = previousFindings.map((prior) => {
+    const assessments: PriorAssessmentView[] = [];
+    for (const job of successful) {
+      const assessment = job.result!.prior_assessments?.find(
+        (candidate) => candidate.prior_finding_id === prior.prior_finding_id,
+      );
+      if (assessment) {
+        assessments.push({
+          job_id: job.job_id,
+          reviewer: job.reviewer,
+          status: assessment.status,
+          note: assessment.note,
+        });
+      }
+    }
+    const statuses = [...new Set(assessments.map(({ status }) => status))];
+    const status: PriorFindingSummary["status"] = statuses.length === 0
+      ? "uncertain"
+      : statuses.length === 1 ? statuses[0] : "conflicted";
+    return {
+      prior_finding_id: prior.prior_finding_id,
+      status,
+      statuses,
+      severity: prior.severity,
+      verified: prior.verified,
+      title: prior.title,
+      path: prior.path,
+      refs: prior.refs,
+      assessments,
+    };
+  });
 
   return {
     jobs: jobs.map((job) => ({
@@ -183,6 +261,7 @@ export function aggregate(jobs: AggregationJob[]): Aggregation {
       verdict: job.result?.verdict ?? null,
     })),
     findings,
+    ...(previousFindings.length > 0 ? { prior_findings: priorSummaries } : {}),
     invalid_jobs: jobs.filter((job) => job.status !== "succeeded" || !job.result).map((job) => job.job_id),
     verdict_conflict: verdicts.has("pass") && verdicts.has("fail"),
     coverage_gap: new Set(coverageSignatures).size > 1,
