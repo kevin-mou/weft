@@ -4,7 +4,7 @@
 
 ## 自动化测试
 
-`test/weft.test.ts` 包含核心逻辑、MCP、Worker、并行审查、定向复审、提案比较、版本对比、质量统计、证据执行与 CI 检查的测试。默认测试还验证 10 个基准案例的基线/目标 oracle；设置 `WEFT_LIVE_REVIEW=1` 后会额外运行完整基准对比。从工程根目录运行 `npm test`。真实 CLI 集成测试的认证和启动方式见[工程 README](../README.md)。
+`test/` 下的 core、adapters、api、review、live、benchmark 测试文件分别覆盖存储/迁移、适配器与看守、MCP/CLI、聚合与 Phase 3、真实适配器集成以及基准 oracle/对比。默认测试验证 10 个基准案例的基线/目标 oracle；设置 `WEFT_LIVE_REVIEW=1` 后会额外运行完整基准对比。从工程根目录运行 `npm test`。真实 CLI 集成测试的认证和启动方式见[工程 README](../README.md)。
 
 ## 适配器与隔离探针
 
