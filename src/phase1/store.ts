@@ -7,7 +7,10 @@ import {
   type PreviousFinding, type PreviousReview, type Rereview, type ReviewInput, type Reviewer, type Submit,
 } from "./contract.js";
 import { aggregate, type Aggregation, type AggregationJob, type StoredResult } from "../phase2/aggregate.js";
-import { decide } from "../phase2/policy.js";
+import { decide, type PriorResolutionSummary } from "../phase2/policy.js";
+import { compareSchema, compareReviews } from "../phase3/compare.js";
+import type { ReviewRecord } from "../phase3/record.js";
+import { statsSchema, summarize } from "../phase3/stats.js";
 
 type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "timed_out";
 type SessionStatus = JobStatus | "incomplete";
@@ -72,6 +75,15 @@ interface ResolutionRow {
   note: string;
   verified_findings: string;
   created_at: string;
+}
+
+interface StoredDecision {
+  decision?: string;
+  final_decision?: string;
+  reason_codes?: string[];
+  human_resolution?: unknown;
+  prior_resolution?: PriorResolutionSummary;
+  aggregation?: Aggregation;
 }
 
 export function workerLock(state: string): DatabaseSync {
@@ -429,6 +441,65 @@ export class Queue {
       created_at: row.created_at,
       updated_at: row.updated_at,
     };
+  }
+
+  private reviewRecordFromRow(row: ReviewRow): ReviewRecord {
+    const request = JSON.parse(row.request) as StoredRequest;
+    const input = JSON.parse(row.input) as ReviewInput;
+    const decision = row.decision ? JSON.parse(row.decision) as StoredDecision : null;
+    return {
+      review_id: row.review_id,
+      status: row.status,
+      review_type: input.review_type ?? "code_review",
+      review_profile: input.review_profile ?? "code_review",
+      previous_review_id: row.parent_review_id ?? input.previous_review?.review_id ?? null,
+      artifact: request.artifact,
+      decision: decision?.decision ?? null,
+      final_decision: decision?.final_decision ?? null,
+      reason_codes: decision?.reason_codes ?? [],
+      human_resolution: Boolean(decision?.human_resolution),
+      findings: decision?.aggregation?.findings ?? [],
+      prior_findings: decision?.aggregation?.prior_findings ?? [],
+      prior_resolution: decision?.prior_resolution,
+      invalid_jobs: decision?.aggregation?.invalid_jobs ?? [],
+      evidence: input.evidence ?? [],
+      jobs: this.jobRows(row.review_id).map((job) => ({
+        status: job.status,
+        attempts: JSON.parse(job.attempts) as Attempt[],
+      })),
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  private reviewRecord(id: string): ReviewRecord {
+    const row = this.reviewRow(id);
+    if (!row) throw new Error("Unknown review ID");
+    return this.reviewRecordFromRow(row);
+  }
+
+  compare(value: unknown) {
+    const request = compareSchema.parse(value);
+    if (request.base_review_id === request.target_review_id) {
+      throw new Error("Cannot compare a review with itself");
+    }
+    const base = this.reviewRecord(request.base_review_id);
+    const target = this.reviewRecord(request.target_review_id);
+    for (const record of [base, target]) {
+      if (record.status === "queued" || record.status === "running") {
+        throw new Error(`Review ${record.review_id} has not completed`);
+      }
+      if (record.status === "cancelled") {
+        throw new Error(`Cancelled review cannot be compared: ${record.review_id}`);
+      }
+    }
+    return compareReviews(base, target);
+  }
+
+  stats(value: unknown) {
+    const request = statsSchema.parse(value);
+    const rows = this.db.prepare("SELECT * FROM reviews ORDER BY created_at").all() as unknown as ReviewRow[];
+    return summarize(rows.map((row) => this.reviewRecordFromRow(row)), request);
   }
 
   cancel(id: string) {

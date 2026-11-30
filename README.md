@@ -39,9 +39,11 @@ MCP 客户端通过 stdio 启动 Gateway。把下方路径替换为本机绝对�
 - `weft.rereview` 对已完成的审查做定向复审：传 `previous_review_id` 和新 `artifact`，其余提交字段与 `weft.submit` 相同；省略 `review_profile` 时继承上一次。上一次审查必须已结束、未取消且至少有一个成功 Job。每个审查者必须为每条旧发现返回 `fixed` / `open` / `uncertain`；`fixed` 需附 `source_reference` 证据。Decision 增加 `prior_resolution` 计数；未解决的旧 critical 仍会触发 `require_review` 或 `block`。
 - `weft.get` 按 `review_id` 查询 Session 状态、冻结输入、各 Job 的执行历史与结果、聚合、建议性门禁与人工裁决。单 Job 时保留顶层 `attempts` / `result`；多 Job 时使用 `jobs[]`。结果中的 `reviewer_identity` 记录审查工具、实际提供商、模型别名与 `provider_route`（路由地址与模型映射，不含令牌）。
 - `weft.cancel` 按 `review_id` 取消所有未完成 Job。执行中的审查进程在 Worker 的下一次轮询时终止。
-- `weft.digest` 计算 diff 摘要与字节数；`weft.get_capabilities` 列出审查者、审查动作、模式、profiles 与证据状态。
+- `weft.digest` 计算 diff 摘要与字节数；`weft.get_capabilities` 列出审查者、审查动作、分析工具、模式、profiles 与证据状态。
 - `weft.submit_resolution` 记录人工裁决，可把指定 finding 标记为 verified；Decision 增加 `human_resolution` 与 `final_decision`。
 - `weft.retry` 对失败/超时 Job 重新排队，保留 Attempt 历史；也可用新的幂等键重新提交。
+- `weft.compare` 比较两个已完成审查的 finding 与决策变化，输出 `persisting` / `new` / `resolved` / `uncertain` / `not_reported`。当 target 是 base 的定向复审时，用旧发现判断区分已修复与未修复；否则未再次报告标为 `not_reported`，不宣称已修复。
+- `weft.stats` 汇总 review/job 状态、决策分布、invalid review rate、human resolution rate、finding 严重度与类型、valid rate、证据状态、原因码和 P50/P95 延迟；支持 `since` 与 `review_profile` 过滤。
 
 `decision` 为 `advisory`：已验证 critical → `block`（建议），未验证 critical 或 verdict 冲突 → `require_review`，未验证 major → `warn`，minor → `pass_with_notes`，必要审查失败/超时/无效 → `incomplete`。证据 `fail` / `error` 分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`。`decision.aggregation` 保存发现匹配、分歧与 coverage gap；定向复审另含 `decision.aggregation.prior_findings` 与 `decision.prior_resolution`。
 

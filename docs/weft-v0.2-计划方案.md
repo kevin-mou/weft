@@ -193,10 +193,14 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 | `weft.get_capabilities` | 列出审查者、审查动作、模式、profiles 与证据状态 |
 | `weft.submit_resolution` | 记录人工裁决，并可验证 finding |
 | `weft.retry` | 对失败/超时 Job 发起新 Attempt |
+| `weft.compare` | 比较两个已完成审查的 finding 与决策差异 |
+| `weft.stats` | 汇总审查质量、finding、证据与延迟指标 |
 
 当前接受 `action=review`、`review_mode=cross_review|parallel_review`、`artifact.type=git_diff`。`generator` 必填；`cross_review` 要求一个与生成方不同的审查者，`parallel_review` 要求两个不同审查者（生成方可参与，Job 标注 `same_tool` / `heterogeneous`）。调用方先将待审修改提交到 Git，再以 base 和 target 的完整 commit SHA 送审。Gateway 验证两者均为指定 workspace 中可解析的 commit，并生成及冻结这两个 commit 之间的 diff。未提交的修改不在首版送审范围内。`weft.digest` 可在提交前取得 `content_digest`；`weft.submit` 的 evidence 必须引用该摘要。workspace 由 Gateway 启动配置指定。
 
 `weft.rereview` 新增 `previous_review_id`，复用 `review_mode`、`generator`、`members`、`artifact`、`review_profile`、`evidence` 与 `idempotency_key`；省略 `review_profile` 时继承上一次审查。它冻结新 diff 与上一次的 finding 清单，要求每个审查者逐条返回 `fixed` / `open` / `uncertain` 判断，并把未解决的旧发现纳入门禁。上一次审查必须已结束、未取消且至少有一个成功 Job；新 diff 通常以上一次 `target_revision` 为 base。
+
+`weft.compare` 接收两个已完成审查的 `review_id`，输出 finding 级版本差异与决策变化；`weft.stats` 汇总当前 workspace 的质量指标，支持 `since` 与 `review_profile` 过滤。两者只读取已保存的 decision、result 与 Attempt，不新增持久化表。
 
 ```json
 {
@@ -450,7 +454,7 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 可选 `code_review` �
 
 ## 13. 数据模型
 
-使用 SQLite 保存冻结输入、Session 与 Job 两层。`reviews` 保存 review ID、幂等键及规范化请求、冻结输入 JSON（含 profile、证据与定向复审上下文）、Session 状态（`queued` / `running` / Job 终态；混合终态为 `incomplete`）、聚合与 advisory 决策 JSON、`parent_review_id`、时间戳；`jobs` 保存 job ID、review ID、审查者、Job 状态、当前 Attempt ID、Attempt 历史（含子进程组 ID、进程启动时间与 Worker 实例标识）、结果 JSON、失败原因与时间戳；`resolutions` 保存人工裁决、备注、已验证 finding 引用与时间。finding 随 Job 结果保存；定向复审的逐条旧发现判断保存在 Job 结果的 `prior_assessments`，跨审查者汇总保存在聚合的 `prior_findings`；`reviewer_identity` 记录审查工具、提供商、模型与路由元数据。提交时冻结输入；Job 完成、取消、超时与恢复按第 4 节的事务约束更新；所有 Job 进入终态后生成聚合与决策。旧版单表数据库在 Gateway/Worker 启动时迁移为 Session/Job 两表；缺少 `parent_review_id` 的旧库在原表上补列。首版 Attempt 历史仍存于 Job JSON，独立 Attempt 表与语义聚合随后续迭代增加。
+使用 SQLite 保存冻结输入、Session 与 Job 两层。`reviews` 保存 review ID、幂等键及规范化请求、冻结输入 JSON（含 profile、证据与定向复审上下文）、Session 状态（`queued` / `running` / Job 终态；混合终态为 `incomplete`）、聚合与 advisory 决策 JSON、`parent_review_id`、时间戳；`jobs` 保存 job ID、review ID、审查者、Job 状态、当前 Attempt ID、Attempt 历史（含子进程组 ID、进程启动时间与 Worker 实例标识）、结果 JSON、失败原因与时间戳；`resolutions` 保存人工裁决、备注、已验证 finding 引用与时间。finding 随 Job 结果保存；定向复审的逐条旧发现判断保存在 Job 结果的 `prior_assessments`，跨审查者汇总保存在聚合的 `prior_findings`；`reviewer_identity` 记录审查工具、提供商、模型与路由元数据。提交时冻结输入；Job 完成、取消、超时与恢复按第 4 节的事务约束更新；所有 Job 进入终态后生成聚合与决策。`weft.compare` 与 `weft.stats` 从已存 decision、result 和 Attempt 派生，不新增表。旧版单表数据库在 Gateway/Worker 启动时迁移为 Session/Job 两表；缺少 `parent_review_id` 的旧库在原表上补列。首版 Attempt 历史仍存于 Job JSON，独立 Attempt 表与语义聚合随后续迭代增加。
 
 ---
 
@@ -533,7 +537,13 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 可选 `code_review` �
 - 连续定向复审会携带上一轮未修复的旧发现，避免在版本迭代中丢失未解决问题。
 - 默认测试覆盖旧发现固定/仍存在、证据校验、缺失判断、门禁升级与 profile 继承；live 套件继续验证两个真实适配器的常规与并行路径。
 
-**尚未交付（Phase 3 后续）**：提案比较、独立版本 diff 视图、CI 集成与质量运营；语义相似度匹配与基准样例扩充继续作为质量改进项。
+**尚未交付（Phase 3 后续）**：提案比较、CI 集成；语义相似度匹配与基准样例扩充继续作为质量改进项。
+
+**版本对比与质量统计（2026-11-30）**。新增两个只读分析工具：
+
+- `weft.compare` 对两个已完成审查做 finding 级版本对比，输出 `persisting` / `new` / `resolved` / `uncertain` / `not_reported`，以及严重度、验证状态和决策变化。匹配使用 `rule_id`、路径与行重叠的启发式，不做语义等价判断。当 target 是 base 的定向复审时，使用 `prior_findings` 把「未被再次报告」区分为已修复、仍存在或无法确认；缺少定向复审证据时保守标记为 `not_reported`，不宣称已修复。
+- `weft.stats` 汇总 review / job 状态、决策分布、invalid review rate、human resolution rate、finding 严重度与类型、unilateral / consensus valid rate、证据状态、原因码和 P50/P95 延迟，支持 `since` 与 `review_profile` 过滤。
+- 默认测试覆盖已修复、仍存在、新发现、统计口径、时间与 profile 过滤，以及自比较和未完成审查的拒绝路径。
 
 ---
 
@@ -553,6 +563,8 @@ v0.1 用 Phase 0 的两份样例做冒烟验证。双审调研以新增有效发
 | Review Latency P95 | 审查耗时 |
 | Cost per Valid Finding | 每个有效发现的模型成本 |
 | Acceptance Rate | 建议采纳率（辅助，不作为质量主指标） |
+
+`weft.stats` 已能计算 Unilateral / Consensus Valid Rate、Invalid Review Rate、Human Resolution Rate、Review Latency P50/P95、决策与 finding 分布等可从现存记录派生的指标。Finding Precision、Critical Recall、False Positive Rate 与 Cost per Valid Finding 需要标注基准集或成本数据，暂不自动计算。
 
 **Phase 2 扩充小规模基准集**：含已知缺陷、无缺陷样本、争议设计案例，比较单模型 vs 双模型的实际收益。否则系统可能只是把模型调用成本翻倍而未改善效果。
 
@@ -585,4 +597,4 @@ v0.1 用 Phase 0 的两份样例做冒烟验证。双审调研以新增有效发
 
 ## 18. 下一步
 
-Phase 0、Phase 1 与 Phase 2 已完成，Phase 3 已开始交付定向复审。下一步根据实际使用反馈评估提案比较、版本差异视图、CI 集成与质量运营，并继续扩充基准样例。
+Phase 0、Phase 1 与 Phase 2 已完成，Phase 3 已交付定向复审、版本对比与质量统计。下一步根据实际使用反馈评估提案比较与 CI 集成，并继续扩充基准样例。

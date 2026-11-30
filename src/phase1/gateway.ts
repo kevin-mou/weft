@@ -4,6 +4,8 @@ import { z } from "zod";
 import { artifactSchema, diffArtifact, rereviewSchema, resolutionSchema, retrySchema, submitSchema } from "./contract.js";
 import { Queue } from "./store.js";
 import { listProfiles } from "../phase2/catalog.js";
+import { compareSchema } from "../phase3/compare.js";
+import { statsSchema } from "../phase3/stats.js";
 
 export async function gateway(workspace: string, state: string) {
   const queue = new Queue(state, workspace);
@@ -44,6 +46,7 @@ export async function gateway(workspace: string, state: string) {
     reviewers: ["claude", "codex"],
     review_actions: ["review", "rereview"],
     review_modes: ["cross_review", "parallel_review"],
+    analysis_tools: ["weft.compare", "weft.stats"],
     profiles: listProfiles(),
     evidence_statuses: ["pass", "fail", "error", "skipped"],
   }));
@@ -55,6 +58,14 @@ export async function gateway(workspace: string, state: string) {
     description: "Requeue failed or timed-out jobs with a new attempt on the next claim.",
     inputSchema: retrySchema,
   }, (data) => reply(queue.retry(data)));
+  server.registerTool("weft.compare", {
+    description: "Compare findings and decisions between two completed reviews.",
+    inputSchema: compareSchema,
+  }, (data) => reply(queue.compare(data)));
+  server.registerTool("weft.stats", {
+    description: "Summarize review quality, findings, evidence, and latency across the workspace.",
+    inputSchema: statsSchema,
+  }, (data) => reply(queue.stats(data)));
   server.server.onclose = () => queue.close();
   await server.connect(transport);
   process.stdin.once("end", () => { void server.close(); });

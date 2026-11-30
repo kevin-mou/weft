@@ -1,0 +1,37 @@
+import type { Evidence } from "../phase1/contract.js";
+import type { AggregatedFinding, PriorFindingSummary } from "../phase2/aggregate.js";
+import type { PriorResolutionSummary } from "../phase2/policy.js";
+
+export interface ReviewAttemptView {
+  started_at?: string;
+  finished_at?: string;
+}
+
+export interface ReviewJobView {
+  status: string;
+  attempts: ReviewAttemptView[];
+}
+
+export interface ReviewRecord {
+  review_id: string;
+  status: string;
+  review_type: string;
+  review_profile: string;
+  previous_review_id: string | null;
+  artifact: {
+    base_revision: string;
+    target_revision: string;
+  };
+  decision: string | null;
+  final_decision: string | null;
+  reason_codes: string[];
+  human_resolution: boolean;
+  findings: AggregatedFinding[];
+  prior_findings: PriorFindingSummary[];
+  prior_resolution?: PriorResolutionSummary;
+  invalid_jobs: string[];
+  evidence: Evidence[];
+  jobs: ReviewJobView[];
+  created_at: string;
+  updated_at: string;
+}

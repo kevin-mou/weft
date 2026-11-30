@@ -111,8 +111,11 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
   expect(capabilities.structuredContent).toMatchObject({
     reviewers: ["claude", "codex"],
     review_actions: ["review", "rereview"],
+    analysis_tools: ["weft.compare", "weft.stats"],
     review_modes: ["cross_review", "parallel_review"],
   });
+  const stats = await client.callTool({ name: "weft.stats", arguments: {} });
+  expect(stats.structuredContent).toMatchObject({ window: { reviews: 0, completed: 0 } });
   expect((capabilities.structuredContent as { profiles: unknown[] }).profiles).toHaveLength(2);
   const digest = await client.callTool({ name: "weft.digest", arguments: { artifact: request.artifact } });
   expect((digest.structuredContent as { content_digest: string }).content_digest).toMatch(/^sha256:[0-9a-f]{64}$/);
@@ -1031,6 +1034,26 @@ test("targeted re-review assesses prior findings and gates unresolved ones", () 
       reason_codes: expect.arrayContaining(["NO_FINDINGS", "PRIOR_FINDINGS_FIXED"]),
       prior_resolution: { fixed: 1, open: 0 },
     });
+    const fixedComparison = queue.compare({
+      base_review_id: initial.review_id, target_review_id: rereview.review_id,
+    });
+    expect(fixedComparison).toMatchObject({
+      comparison_version: "1.0",
+      base: { review_id: initial.review_id },
+      target: { review_id: rereview.review_id },
+      decision: { base: "block", target: "pass", changed: true },
+      findings: { summary: {
+        base_total: 1, target_total: 0, persisting: 0, new: 0,
+        resolved: 1, uncertain: 0, not_reported: 0,
+      } },
+      prior_resolution: { total: 1, fixed: 1, open: 0 },
+    });
+    expect(fixedComparison.findings.entries).toEqual([
+      expect.objectContaining({
+        status: "resolved", prior_finding_id: "PF-1", prior_status: "fixed",
+        base: expect.objectContaining({ severity: "critical" }), target: null,
+      }),
+    ]);
 
     const openReview = queue.rereview({
       previous_review_id: initial.review_id,
@@ -1045,7 +1068,14 @@ test("targeted re-review assesses prior findings and gates unresolved ones", () 
       limitations: [],
     };
     const openResult = normalizeResult(third.input, {
-      verdict: "pass", coverage: openCoverage, findings: [], scope_note: "",
+      verdict: "fail", coverage: openCoverage, scope_note: "",
+      findings: [{
+        category: "regression", rule_id: "regression", severity: "minor",
+        location: { path: "example.txt", start_line: 2, end_line: 2 },
+        title: "new issue", issue: "new issue", suggestion: "check",
+        evidence: [{ type: "source_reference" as const, reference: "example.txt:2" }],
+        confidence: "medium" as const,
+      }],
       ...assessment("open"),
     });
     queue.finish(third.job_id, third.attempt, "succeeded", null, openResult);
@@ -1054,6 +1084,22 @@ test("targeted re-review assesses prior findings and gates unresolved ones", () 
       reason_codes: expect.arrayContaining(["PRIOR_CRITICAL_OPEN"]),
       prior_resolution: { open: 1 },
     });
+    const openComparison = queue.compare({
+      base_review_id: initial.review_id, target_review_id: openReview.review_id,
+    });
+    expect(openComparison.findings.summary).toMatchObject({
+      base_total: 1, target_total: 1, persisting: 1, new: 1, resolved: 0, not_reported: 0,
+    });
+    expect(openComparison.findings.entries).toEqual([
+      expect.objectContaining({
+        status: "persisting", prior_status: "open", target: null,
+        base: expect.objectContaining({ severity: "critical" }),
+      }),
+      expect.objectContaining({
+        status: "new", base: null,
+        target: expect.objectContaining({ rule_id: "regression", severity: "minor" }),
+      }),
+    ]);
 
     const chained = queue.rereview({
       previous_review_id: openReview.review_id,
@@ -1063,9 +1109,85 @@ test("targeted re-review assesses prior findings and gates unresolved ones", () 
     const fourth = queue.claim("w4")!;
     expect(fourth.input.previous_review?.review_id).toBe(openReview.review_id);
     expect(fourth.input.previous_review?.findings).toEqual([
-      expect.objectContaining({ prior_finding_id: "PF-1", severity: "critical", verified: true }),
+      expect.objectContaining({ prior_finding_id: "PF-1", rule_id: "regression", severity: "minor" }),
+      expect.objectContaining({
+        prior_finding_id: "PF-2", rule_id: "correctness", severity: "critical", verified: true,
+      }),
     ]);
     queue.cancel(chained.review_id);
+  } finally {
+    queue.close();
+  }
+}, 10_000);
+
+test("stats summarize decisions, findings, evidence, and latency", () => {
+  const { workspace, state, request } = fixture();
+  const queue = new Queue(state, workspace);
+  try {
+    const completed = queue.submit({
+      ...request, review_profile: "security_review", idempotency_key: "stats-completed",
+      evidence: [{
+        type: "type_check", status: "pass", tool: "tsc", version: "1.0",
+        artifact_digest: diffArtifact(workspace, request.artifact).content_digest,
+        executed_at: new Date().toISOString(),
+      }],
+    });
+    const job = queue.claim("w1")!;
+    const coverage = {
+      checked_criteria: job.input.criteria.map(({ id }) => id),
+      unchecked_criteria: [],
+      inspected_artifacts: ["example.txt"],
+      limitations: [],
+    };
+    const result = normalizeResult(job.input, {
+      verdict: "fail", coverage, scope_note: "",
+      findings: [{
+        category: "security", rule_id: job.input.criteria[0].id, severity: "major",
+        location: { path: "example.txt", start_line: 1, end_line: 1 },
+        title: "issue", issue: "issue", suggestion: "fix",
+        evidence: [{ type: "source_reference" as const, reference: "example.txt:1" }],
+        confidence: "medium" as const,
+      }],
+    });
+    queue.finish(job.job_id, job.attempt, "succeeded", null, result);
+    const queued = queue.submit({ ...request, idempotency_key: "stats-queued" });
+
+    const stats = queue.stats({});
+    expect(stats.window).toMatchObject({ reviews: 2, completed: 1, since: null });
+    expect(stats.reviews).toMatchObject({
+      by_status: { succeeded: 1, queued: 1 },
+      by_type: { code_review: 2 },
+      by_profile: { security_review: 1, code_review: 1 },
+      by_decision: { warn: 1, none: 1 },
+      by_final_decision: { warn: 1, none: 1 },
+      human_resolved: 0,
+      human_resolution_rate: 0,
+    });
+    expect(stats.jobs).toMatchObject({
+      total: 2, by_status: { succeeded: 1, queued: 1 }, invalid: 0, invalid_rate: 0,
+    });
+    expect(stats.findings).toMatchObject({
+      total: 1, by_severity: { major: 1 }, by_type: { UNILATERAL: 1 }, verified: 0,
+      unilateral_valid_rate: 0, consensus_valid_rate: null,
+    });
+    expect(stats.evidence).toMatchObject({
+      reviews_with_evidence: 1, items: 1, by_status: { pass: 1 },
+    });
+    expect(stats.latency_ms.samples).toBe(1);
+    expect(stats.latency_ms.p95).toEqual(expect.any(Number));
+
+    expect(queue.stats({ review_profile: "security_review" }).window).toMatchObject({
+      reviews: 1, completed: 1,
+    });
+    const future = new Date(Date.now() + 60_000).toISOString();
+    expect(queue.stats({ since: future }).window.reviews).toBe(0);
+    expect(() => queue.stats({ since: "not-a-date" })).toThrow(/valid timestamp/);
+    expect(() => queue.compare({
+      base_review_id: completed.review_id, target_review_id: completed.review_id,
+    })).toThrow(/itself/);
+    expect(() => queue.compare({
+      base_review_id: completed.review_id, target_review_id: queued.review_id,
+    })).toThrow(/has not completed/);
   } finally {
     queue.close();
   }
