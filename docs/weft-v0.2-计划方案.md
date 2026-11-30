@@ -101,7 +101,7 @@ Job 状态为 `queued → running → succeeded | failed | cancelled | timed_out
 
 ### 4.1 技术栈
 
-首版实现使用 **TypeScript + Node.js 24**，MCP 接入采用官方 SDK（`@modelcontextprotocol/sdk`）；持久化用 SQLite（`better-sqlite3`，并评估 Node 内置 `node:sqlite` 的成熟度），结构化校验用 zod，测试用 vitest。以 npm 包分发并提供 `weft` 命令：Gateway 由宿主以 MCP Server 方式拉起，Worker 由用户显式启动。Phase 0 的隔离探针与适配器调用脚本使用同一技术栈，避免返工。适配器可执行文件路径为配置项；每次执行记录可执行路径与实际版本，供审计。
+首版实现使用 **TypeScript + Node.js 24**，MCP 接入采用官方 SDK（`@modelcontextprotocol/sdk`）；持久化使用 Node 内置 `node:sqlite`（WAL），结构化校验用 zod，测试用 vitest。以 npm 包分发并提供 `weft` 命令：Gateway 由宿主以 MCP Server 方式拉起，Worker 由用户显式启动。Phase 0 的隔离探针与适配器调用脚本使用同一技术栈，避免返工。适配器可执行文件路径为配置项；每次执行记录可执行路径与实际版本，供审计。
 
 ### 4.2 进程模型与恢复
 
