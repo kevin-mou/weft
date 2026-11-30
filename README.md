@@ -11,7 +11,7 @@ export WEFT_CODEX_AUTH_FILE="/absolute/path/to/dedicated-codex-auth.json"
 node dist/src/cli.js worker /absolute/path/to/repo
 ```
 
-Worker 在前台运行，状态和日志写到 stderr。可以重定向到指定的日志文件。队列和审查记录保存在 `~/.weft/<workspace-hash>/queue.sqlite`，其中包含完整 diff。每个审查进程使用私有临时目录，正常结束后清理。Codex 凭据只在该目录内使用。
+Worker 在前台运行，状态和日志写到 stderr。可以重定向到指定的日志文件。队列和审查记录保存在 `~/.weft/<workspace-hash>/queue.sqlite`，其中包含完整 diff。每个审查进程使用私有临时目录，正常结束后清理。Codex 凭据只在该目录内使用。Worker 崩溃后，看守在确认父进程已退出且审查进程组消失后立即清理该临时目录并退出；进程组仍存活时按审查超时兜底终止。
 
 | Worker 环境变量 | 用途 |
 |---|---|

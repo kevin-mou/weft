@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -340,6 +340,84 @@ test("a guarded command stays closed when the watchdog cannot initialize", async
   expect(result).toMatchObject({ groupGone: true, timedOut: false, error: "Watchdog exited before review completed" });
   expect(existsSync(marker)).toBe(false);
 });
+
+test("orphaned watchdog cleans the review directory once parent and group are gone", async () => {
+  const { workspace } = fixture();
+  const cleanup = path.join(workspace, "cleanup");
+  mkdirSync(cleanup);
+  writeFileSync(path.join(cleanup, "auth.json"), "secret");
+  const group = spawn("/bin/sleep", ["30"], { stdio: "ignore", detached: true });
+  const groupPid = group.pid;
+  if (!groupPid) throw new Error("failed to spawn the test process group");
+  const pidFile = path.join(workspace, "watchdog.pid");
+  const supervisor = `
+    import { spawn } from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    const [watchdog, pgid, deadline, dir, pidFile] = process.argv.slice(1);
+    const child = spawn(process.execPath, [watchdog, pgid, deadline, String(process.pid), dir], {
+      detached: true, stdio: "ignore", env: { ...process.env, WEFT_WATCHDOG_ACK: "1" },
+    });
+    writeFileSync(pidFile, String(child.pid));
+    child.unref();
+    process.exit(0);
+  `;
+  const launched = spawn(process.execPath, [
+    "--input-type=module", "-e", supervisor,
+    path.resolve("dist/src/adapters/watchdog.mjs"), String(groupPid),
+    String(Date.now() + 60_000), cleanup, pidFile,
+  ], { stdio: "ignore" });
+  let watchdogPid: number | undefined;
+  try {
+    await new Promise<void>((resolve) => launched.once("close", () => resolve()));
+    watchdogPid = Number(readFileSync(pidFile, "utf8"));
+    expect(watchdogPid).toBeGreaterThan(1);
+    process.kill(-groupPid, "SIGKILL");
+    let alive = true;
+    for (let tries = 0; tries < 100; tries++) {
+      alive = (() => { try { process.kill(watchdogPid!, 0); return true; } catch { return false; } })();
+      if (!alive && !existsSync(cleanup)) break;
+      await delay(50);
+    }
+    expect(alive).toBe(false);
+    expect(existsSync(cleanup)).toBe(false);
+  } finally {
+    try { process.kill(-groupPid, "SIGKILL"); } catch {}
+    if (watchdogPid) { try { process.kill(watchdogPid, "SIGKILL"); } catch {} }
+  }
+}, 10_000);
+
+test("watchdog keeps the review directory while its parent is alive", async () => {
+  const { workspace } = fixture();
+  const cleanup = path.join(workspace, "cleanup");
+  mkdirSync(cleanup);
+  writeFileSync(path.join(cleanup, "result.json"), "{}");
+  const group = spawn("/bin/sleep", ["30"], { stdio: "ignore", detached: true });
+  const groupPid = group.pid;
+  if (!groupPid) throw new Error("failed to spawn the test process group");
+  const watchdog = spawn(process.execPath, [
+    path.resolve("dist/src/adapters/watchdog.mjs"),
+    String(groupPid), String(Date.now() + 60_000), String(process.pid), cleanup,
+  ], { stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, WEFT_WATCHDOG_ACK: "1" } });
+  try {
+    const ready = await new Promise<string>((resolve, reject) => {
+      let buffer = "";
+      watchdog.stdout!.setEncoding("utf8");
+      watchdog.stdout!.on("data", (chunk: string) => {
+        buffer += chunk;
+        if (buffer === "ready\n") resolve(buffer);
+      });
+      watchdog.once("exit", () => reject(new Error("watchdog exited before ready")));
+    });
+    expect(ready).toBe("ready\n");
+    process.kill(-groupPid, "SIGKILL");
+    await delay(800);
+    expect(existsSync(cleanup)).toBe(true);
+  } finally {
+    watchdog.kill("SIGKILL");
+    await new Promise<void>((resolve) => watchdog.once("exit", () => resolve()));
+    try { process.kill(-groupPid, "SIGKILL"); } catch {}
+  }
+}, 10_000);
 
 test("Codex identity accepts recognized metadata and rejects blank or standalone diagnostics", async () => {
   const { workspace } = fixture();

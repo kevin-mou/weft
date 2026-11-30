@@ -186,7 +186,7 @@ export function runProcess(options: RunProcessOptions): Promise<RunProcessResult
 
     if (child.pid) {
       const deadline = guarded ? started + watchdogMs : watchdogMs;
-      watchdog = spawn(process.execPath, [WATCHDOG_SCRIPT, String(child.pid), String(deadline), ...(options.cleanupDir ? [options.cleanupDir] : [])], {
+      watchdog = spawn(process.execPath, [WATCHDOG_SCRIPT, String(child.pid), String(deadline), String(process.pid), ...(options.cleanupDir ? [options.cleanupDir] : [])], {
         detached: true,
         stdio: guarded ? ["ignore", "pipe", "ignore"] : "ignore",
         env: {
