@@ -1,23 +1,59 @@
 #!/usr/bin/env node
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { gateway } from "./phase1/gateway.js";
+import { Queue } from "./phase1/store.js";
 import { worker } from "./phase1/worker.js";
 import { checkSummary, parseCheckArgs, runCheck } from "./phase3/ci.js";
 
+const PROFILE_MODES = ["profiles", "profile-upsert", "profile-delete"];
+
 async function main() {
   const [mode, workspaceArg, ...rest] = process.argv.slice(2);
-  if (!["gateway", "worker", "check"].includes(mode) || !workspaceArg || (mode !== "check" && rest.length)) {
-    throw new Error("Usage: weft <gateway|worker> <workspace> | weft check <workspace> [options]");
+  const allowsOptions = mode === "check" || PROFILE_MODES.includes(mode);
+  if (!["gateway", "worker", "check", ...PROFILE_MODES].includes(mode) || !workspaceArg || (!allowsOptions && rest.length)) {
+    throw new Error("Usage: weft <gateway|worker> <workspace> | weft check <workspace> [options] | weft <profiles|profile-upsert|profile-delete> <workspace> [options]");
   }
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   const workspace = realpathSync(execFileSync("/usr/bin/git", ["-C", workspaceArg, "rev-parse", "--show-toplevel"], {
     env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000,
   }).trim());
   const state = path.join(os.homedir(), ".weft", createHash("sha256").update(workspace).digest("hex"));
+  if (PROFILE_MODES.includes(mode)) {
+    const queue = new Queue(state, workspace);
+    try {
+      if (mode === "profiles") {
+        if (rest.length > 1 || (rest.length === 1 && rest[0] !== "--json")) {
+          throw new Error("Usage: weft profiles <workspace> [--json]");
+        }
+        const profiles = queue.listProfiles();
+        if (rest[0] === "--json") {
+          process.stdout.write(JSON.stringify({ profiles }, null, 2) + "\n");
+        } else {
+          for (const profile of profiles) {
+            process.stdout.write(`${profile.id}\t${profile.version}\t${profile.source}\t${profile.criteria.map((criterion) => criterion.id).join(",")}\n`);
+          }
+        }
+      } else if (mode === "profile-upsert") {
+        if (rest.length !== 2 || rest[0] !== "--file") {
+          throw new Error("Usage: weft profile-upsert <workspace> --file <profile.json>");
+        }
+        const request = JSON.parse(readFileSync(path.resolve(rest[1]), "utf8"));
+        process.stdout.write(JSON.stringify(queue.upsertProfile(request), null, 2) + "\n");
+      } else {
+        if (rest.length !== 2 || rest[0] !== "--id") {
+          throw new Error("Usage: weft profile-delete <workspace> --id <profile_id>");
+        }
+        process.stdout.write(JSON.stringify(queue.deleteProfile({ profile_id: rest[1] }), null, 2) + "\n");
+      }
+    } finally {
+      queue.close();
+    }
+    return;
+  }
   if (mode === "gateway") return gateway(workspace, state);
   if (mode === "check") {
     try {

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import {
   freeze, resolutionSchema, rereviewSchema, retrySchema, submitSchema,
@@ -144,6 +144,7 @@ export class Queue {
     mkdirSync(state, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path.join(state, "queue.sqlite"));
     this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+    this.backupBeforeMigration(state);
     this.migrate();
   }
 
@@ -157,6 +158,26 @@ export class Queue {
   private columns(table: string): string[] {
     const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
     return rows.map((row) => row.name);
+  }
+
+  private backupBeforeMigration(state: string) {
+    const tables = this.tableNames();
+    if (!tables.has("reviews")) return;
+    let version = 0;
+    if (tables.has("schema_migrations")) {
+      const row = this.db.prepare("SELECT MAX(version) AS version FROM schema_migrations")
+        .get() as unknown as { version: number | null } | undefined;
+      version = row?.version ?? 0;
+    }
+    const needsMigration = version < SCHEMA_VERSION ||
+      !tables.has("attempts") ||
+      !tables.has("profiles") ||
+      !this.columns("reviews").includes("parent_review_id");
+    if (!needsMigration) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const backup = path.join(state, `queue.sqlite.bak-${stamp}-${randomUUID().slice(0, 8)}`);
+    this.db.exec(`VACUUM INTO '${backup.replace(/'/g, "''")}'`);
+    chmodSync(backup, 0o600);
   }
 
   private migrate() {

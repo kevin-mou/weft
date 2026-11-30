@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1067,6 +1067,42 @@ test("custom criteria profiles are versioned and used by reviews", () => {
   }
 }, 10_000);
 
+test("profile CLI lists, upserts, and deletes custom profiles", () => {
+  const { workspace, home } = fixture();
+  const cli = path.resolve("dist/src/cli.js");
+  const file = path.join(workspace, "profile.json");
+  writeFileSync(file, JSON.stringify({
+    profile_id: "docs_review",
+    version: "docs-v1",
+    criteria: [{ id: "DOC.CLARITY", text: "Check documentation clarity." }],
+  }));
+  const env = { ...process.env, HOME: home };
+  const upsert = spawnSync(process.execPath, [
+    cli, "profile-upsert", workspace, "--file", file,
+  ], { env, encoding: "utf8", timeout: 20_000 });
+  expect(upsert.status, upsert.stderr).toBe(0);
+  expect(JSON.parse(upsert.stdout)).toMatchObject({
+    id: "docs_review", version: "docs-v1", source: "database",
+  });
+
+  const listed = spawnSync(process.execPath, [
+    cli, "profiles", workspace, "--json",
+  ], { env, encoding: "utf8", timeout: 20_000 });
+  expect(listed.status, listed.stderr).toBe(0);
+  expect((JSON.parse(listed.stdout) as { profiles: unknown[] }).profiles).toHaveLength(3);
+
+  const removed = spawnSync(process.execPath, [
+    cli, "profile-delete", workspace, "--id", "docs_review",
+  ], { env, encoding: "utf8", timeout: 20_000 });
+  expect(removed.status, removed.stderr).toBe(0);
+  expect(JSON.parse(removed.stdout)).toMatchObject({ profile_id: "docs_review", deleted: true });
+
+  const after = spawnSync(process.execPath, [
+    cli, "profiles", workspace, "--json",
+  ], { env, encoding: "utf8", timeout: 20_000 });
+  expect((JSON.parse(after.stdout) as { profiles: unknown[] }).profiles).toHaveLength(2);
+}, 30_000);
+
 test("evidence sandbox support is platform-gated", () => {
   expect(evidenceSandboxSupported("darwin")).toBe(true);
   expect(evidenceSandboxSupported("linux")).toBe(false);
@@ -1112,6 +1148,17 @@ test("evidence execution is opt-in and records command results", async () => {
       });
       expect(denied.status).toBe("fail");
       expect(denied.details).toMatch(/exit=1|not permitted|denied/i);
+
+      const escape = path.join(os.tmpdir(), `weft-evidence-escape-${process.pid}`);
+      try {
+        const writeDenied = await runEvidence(workspace, {
+          artifact: request.artifact, command: ["/bin/sh", "-c", `touch ${JSON.stringify(escape)}`], timeout_ms: 5000,
+        });
+        expect(writeDenied.status).toBe("fail");
+        expect(existsSync(escape)).toBe(false);
+      } finally {
+        rmSync(escape, { force: true });
+      }
     }
   } finally {
     if (previous === undefined) delete process.env.WEFT_ALLOW_EVIDENCE_EXEC;
@@ -1159,6 +1206,24 @@ test("semantic matching corpus separates paraphrases from factual conflicts", ()
       finding("权限校验缺失", "外部输入缺少校验", 1),
       finding("权限校验缺失", "外部输入未校验", 10),
     ),
+    pair(
+      finding("zero-denominator null guard removed",
+        "the zero denominator guard is removed and division returns infinity instead of null", 1),
+      finding("zero denominators no longer return null",
+        "the zero check is removed so division returns infinity instead of null", 10),
+    ),
+    pair(
+      finding("validation accepts negative and fractional values",
+        "negative numbers and fractional values are accepted as valid", 1),
+      finding("function accepts negative numbers",
+        "negative and fractional values are accepted without validation", 10),
+    ),
+    pair(
+      finding("sparse array holes become NaN values",
+        "the loop converts sparse array holes to NaN entries", 1),
+      finding("sparse arrays now produce NaN entries",
+        "holes in sparse arrays are converted into NaN entries", 10),
+    ),
   ];
   for (const match of paraphrases) {
     expect(match.findings).toHaveLength(1);
@@ -1174,6 +1239,16 @@ test("semantic matching corpus separates paraphrases from factual conflicts", ()
     pair(
       finding("权限校验缺失", "外部输入缺少校验", 1),
       finding("缓存并发写入", "并发更新破坏缓存", 1),
+    ),
+    pair(
+      finding("zero-denominator null guard removed",
+        "the zero denominator guard is removed and division returns infinity instead of null", 1),
+      finding("sparse array holes become NaN values",
+        "the loop converts sparse array holes to NaN entries", 1),
+    ),
+    pair(
+      finding("missing authorization check", "the operation does not check authorization", 1),
+      finding("SQL injection risk", "untrusted SQL is concatenated into the query", 1),
     ),
   ];
   for (const conflict of conflicts) {
@@ -1909,6 +1984,9 @@ test("legacy single-job rows migrate to session/job storage", async () => {
 
   const queue = new Queue(state, workspace);
   try {
+    const backups = readdirSync(state).filter((name) => name.startsWith("queue.sqlite.bak-"));
+    expect(backups).toHaveLength(1);
+    expect(statSync(path.join(state, backups[0])).mode & 0o777).toBe(0o600);
     const record = queue.get("rev_legacy");
     expect(record.status).toBe("queued");
     expect(record.jobs).toHaveLength(1);

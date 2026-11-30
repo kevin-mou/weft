@@ -35,7 +35,7 @@ MCP 客户端通过 stdio 启动 Gateway。把下方路径替换为本机绝对�
 }
 ```
 
-启用 `weft.run_evidence` 时，在 Gateway 的 MCP 配置中增加 `"env": { "WEFT_ALLOW_EVIDENCE_EXEC": "1" }`；默认关闭。需要文件系统隔离时再加 `"WEFT_EVIDENCE_SANDBOX": "1"`（macOS Seatbelt，拒绝宿主 home 读写与网络；需要网络的检查不要启用）。
+启用 `weft.run_evidence` 时，在 Gateway 的 MCP 配置中增加 `"env": { "WEFT_ALLOW_EVIDENCE_EXEC": "1" }`；默认关闭。需要文件系统隔离时再加 `"WEFT_EVIDENCE_SANDBOX": "1"`（macOS Seatbelt，拒绝宿主 home 读取、workspace/临时目录之外的写入与网络；需要网络或外部临时写入的检查不要启用）。
 
 - `weft.submit` 接受 `action: "review"`、`review_mode: "cross_review" | "parallel_review"`、`generator`、`members`、`artifact`、`review_profile`、`evidence`、可选的 `evidence_commands` 和 `idempotency_key`。`cross_review` 要求一个与生成方不同的审查者；`parallel_review` 要求两个不同审查者，生成方可作为其中一个（Job 以 `same_tool` / `heterogeneous` 标注关系）。`review_profile` 可选 `code_review` / `security_review`，也可使用 `weft.upsert_profile` 创建的自定义 profile。`evidence` 的 `artifact_digest` 必须等于冻结 diff 摘要（可先用 `weft.digest` 获取）。配置 opt-in 后，`evidence_commands` 会在首次冻结前按 argv 执行，并把结果并入 evidence；同一幂等键重放不会重复执行。先把工作提交到 Git，再给 `artifact` 传 `type: "git_diff"`、`base_revision` 和 `target_revision` 的完整 SHA。单条 diff 上限为 512 KiB。
 - `weft.rereview` 对已完成的审查做定向复审：传 `previous_review_id` 和新 `artifact`，复用 `review_mode`、`generator`、`members`、`review_profile`、`requirements`、`constraints`、`evidence` 与 `idempotency_key`（不支持 `evidence_commands`）；省略 `review_profile` 时继承上一次。上一次审查必须已结束、未取消且至少有一个成功 Job。每个审查者必须为每条旧发现返回 `fixed` / `open` / `uncertain`；`fixed` 需附 `source_reference` 证据。Decision 增加 `prior_resolution` 计数；未解决的旧 critical 仍会触发 `require_review` 或 `block`。
@@ -47,8 +47,8 @@ MCP 客户端通过 stdio 启动 Gateway。把下方路径替换为本机绝对�
 - `weft.retry` 对失败/超时 Job 重新排队，保留 Attempt 历史；也可用新的幂等键重新提交。
 - `weft.compare` 比较两个已完成审查的 finding 与决策变化，输出 `persisting` / `new` / `resolved` / `uncertain` / `not_reported`。当 target 是 base 的定向复审时，用旧发现判断区分已修复与未修复；否则未再次报告标为 `not_reported`，不宣称已修复。
 - `weft.stats` 汇总 review/job 状态、决策分布、invalid review rate、human resolution rate、finding 严重度与类型、valid rate、证据状态、原因码和 P50/P95 延迟；支持 `since` 与 `review_profile` 过滤。
-- `weft.run_evidence` 在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 后运行本地命令（argv 数组，不走 shell），返回带冻结 diff 摘要、状态和截断输出的 evidence，供 `weft.submit` 使用；命令在 workspace 内执行，带超时与进程组清理。设置 `WEFT_EVIDENCE_SANDBOX=1` 时在 macOS 上启用 Seatbelt，拒绝宿主 home 读写与网络；默认关闭，未启用时只应运行可信命令。
-- `weft.list_profiles` 列出内置与自定义 Criteria profile 的完整内容；`weft.upsert_profile` 创建或更新数据库自定义 profile；`weft.delete_profile` 删除自定义 profile。内置 `code_review` / `security_review` 不可覆盖或删除，`weft.get_capabilities` 返回内置/自定义 profile 的 ID、来源与 `schema_version`。
+- `weft.run_evidence` 在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 后运行本地命令（argv 数组，不走 shell），返回带冻结 diff 摘要、状态和截断输出的 evidence，供 `weft.submit` 使用；命令在 workspace 内执行，带超时与进程组清理。设置 `WEFT_EVIDENCE_SANDBOX=1` 时在 macOS 上启用 Seatbelt，拒绝宿主 home 读取、workspace/临时目录之外的写入与网络；默认关闭，未启用时只应运行可信命令。
+- `weft.list_profiles` 列出内置与自定义 Criteria profile 的完整内容；`weft.upsert_profile` 创建或更新数据库自定义 profile；`weft.delete_profile` 删除自定义 profile。内置 `code_review` / `security_review` 不可覆盖或删除，`weft.get_capabilities` 返回内置/自定义 profile 的 ID、来源与 `schema_version`。CLI 等价入口为 `weft profiles <workspace> [--json]`、`weft profile-upsert <workspace> --file <profile.json>` 和 `weft profile-delete <workspace> --id <profile_id>`。
 
 `decision` 为 `advisory`：已验证 critical → `block`（建议），未验证 critical 或 verdict 冲突 → `require_review`，未验证 major → `warn`，minor → `pass_with_notes`，必要审查失败/超时/无效 → `incomplete`。证据 `fail` / `error` 分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`；同一位置的事实冲突候选触发 `FACTUAL_CONFLICT` 并要求人工复核。`decision.aggregation` 保存发现匹配、分歧与 coverage gap；定向复审另含 `decision.aggregation.prior_findings` 与 `decision.prior_resolution`。
 

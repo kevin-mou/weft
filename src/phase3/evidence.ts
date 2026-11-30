@@ -38,7 +38,7 @@ function sandboxProfile(root: string, temp: string, bin: string): string {
     "(version 1)",
     "(allow default)",
     `(deny file-read* (require-all (subpath ${quote(home)}) (require-not (subpath ${quote(root)})) (require-not (subpath ${quote(temp)})) (require-not (literal ${quote(bin)}))))`,
-    `(deny file-write* (require-all (subpath ${quote(home)}) (require-not (subpath ${quote(root)})) (require-not (subpath ${quote(temp)}))))`,
+    `(deny file-write* (require-all (require-not (subpath ${quote(root)})) (require-not (subpath ${quote(temp)})) (require-not (literal "/dev/null"))))`,
     "(deny network*)",
   ].join("\n") + "\n";
 }

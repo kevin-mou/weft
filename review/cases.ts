@@ -114,4 +114,34 @@ export const cases: BenchmarkCase[] = [
     entry: "startsWithV",
     targetMeetsRequirement: true,
   },
+  {
+    id: "safe-json-parse",
+    requirement: "Parse a JSON string and return null for invalid input. Inputs are strings; do not throw.",
+    base: `export function parse(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}`,
+    target: `export function parse(text) {
+  return JSON.parse(text);
+}`,
+    check: `(() => { try { return parse('{"a":1}')?.a === 1 && parse("invalid") === null; } catch { return false; } })()`,
+    entry: "parse",
+    targetMeetsRequirement: false,
+  },
+  {
+    id: "unique-order",
+    requirement: "Return the unique values from an array in first-occurrence order. The input array must not be mutated.",
+    base: `export function unique(values) {
+  return [...new Set(values)];
+}`,
+    target: `export function unique(values) {
+  return values.filter((value, index) => values.indexOf(value) === index);
+}`,
+    check: `(() => { const input = [1, 2, 1, 3, 2]; const output = unique(input); return JSON.stringify(output) === "[1,2,3]" && JSON.stringify(input) === "[1,2,1,3,2]"; })()`,
+    entry: "unique",
+    targetMeetsRequirement: true,
+  },
 ];
