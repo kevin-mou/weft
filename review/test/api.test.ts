@@ -8,15 +8,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, test } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../src/contracts/review.js";
-import { Queue, workerLock } from "../src/core/queue.js";
-import { reviewProfile } from "../src/review/runner.js";
-import { runProcess } from "../src/adapters/spawn.js";
-import { aggregate, type StoredResult } from "../src/review/aggregate.js";
-import { decide } from "../src/review/policy.js";
-import { normalizeProposalResult } from "../src/proposals/index.js";
-import { checkExitCode, parseCheckArgs } from "../src/ci/index.js";
-import { evidenceSandboxSupported, runEvidence } from "../src/evidence/index.js";
+import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../../src/contracts/review.js";
+import { Queue, workerLock } from "../../src/core/queue.js";
+import { reviewProfile } from "../../src/review/runner.js";
+import { runProcess } from "../../src/adapters/spawn.js";
+import { aggregate, type StoredResult } from "../../src/review/aggregate.js";
+import { decide } from "../../src/review/policy.js";
+import { normalizeProposalResult } from "../../src/proposals/index.js";
+import { checkExitCode, parseCheckArgs } from "../../src/ci/index.js";
+import { evidenceSandboxSupported, runEvidence } from "../../src/evidence/index.js";
 import { cases } from "../benchmark/cases.js";
 import { cleanupFixtures, fixture } from "./support.js";
 
@@ -64,18 +64,26 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
   expect(profiles[0].criteria.every((id) => typeof id === "string")).toBe(true);
   const digest = await client.callTool({ name: "weft.digest", arguments: { artifact: request.artifact } });
   expect((digest.structuredContent as { content_digest: string }).content_digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+  const marker = path.join(home, "evidence-marker");
   const submitArgs = {
     ...request,
     evidence_commands: [{
-      command: ["/bin/sh", "-c", "printf x >> evidence-marker"], timeout_ms: 5000,
+      command: [process.execPath, "-e", 'setTimeout(() => require("node:fs").appendFileSync(process.argv[1], "x"), 450)', marker], timeout_ms: 5000,
     }],
   };
-  const submitted = await client.callTool({ name: "weft.submit", arguments: submitArgs });
+  const concurrentClient = await connect();
+  const submissions = await Promise.all([
+    client.callTool({ name: "weft.submit", arguments: submitArgs }),
+    concurrentClient.callTool({ name: "weft.submit", arguments: submitArgs }),
+  ]).finally(() => concurrentClient.close());
+  const submitted = submissions.find((result) => !result.isError)!;
+  expect(submissions.filter((result) => result.isError)).toHaveLength(1);
+  expect(JSON.stringify(submissions.find((result) => result.isError))).toContain("already reserved");
   const handle = submitted.structuredContent as { review_id: string };
   expect(handle).toMatchObject({ status: "queued" });
   const replay = await client.callTool({ name: "weft.submit", arguments: submitArgs });
   expect(replay.structuredContent).toMatchObject({ review_id: handle.review_id });
-  expect(readFileSync(path.join(workspace, "evidence-marker"), "utf8")).toBe("x");
+  expect(readFileSync(marker, "utf8")).toBe("x");
   await client.close();
   const reconnect = await connect();
   try {
@@ -83,7 +91,7 @@ test("MCP submit, reconnect and cancel through the built CLI", async () => {
     expect((await reconnect.callTool({ name: "weft.get", arguments: args })).structuredContent)
       .toMatchObject({
         status: "queued",
-        input: { evidence: [expect.objectContaining({ status: "pass", tool: "/bin/sh" })] },
+        input: { evidence: [expect.objectContaining({ status: "pass", tool: process.execPath })] },
       });
     expect((await reconnect.callTool({ name: "weft.cancel", arguments: args })).structuredContent)
       .toMatchObject({ status: "cancelled" });
@@ -155,13 +163,16 @@ test("evidence execution is opt-in and records command results", async () => {
     })).rejects.toThrow(/disabled/);
 
     process.env.WEFT_ALLOW_EVIDENCE_EXEC = "1";
+    writeFileSync(path.join(workspace, "example.txt"), "dirty working copy\n");
     const passed = await runEvidence(workspace, {
-      artifact: request.artifact, command: ["/bin/echo", "ok"], timeout_ms: 5000,
+      artifact: request.artifact, command: ["/bin/cat", "example.txt"], timeout_ms: 5000,
     });
-    expect(passed).toMatchObject({ status: "pass", tool: "/bin/echo" });
+    expect(passed).toMatchObject({ status: "pass", tool: "/bin/cat" });
     expect(passed.artifact_digest).toMatch(/^sha256:[0-9a-f]{64}$/);
     expect(passed.details).toContain("stdout");
-    expect(passed.details).toContain("ok");
+    expect(passed.details).toContain("after\n");
+    expect(passed.details).not.toContain("dirty working copy");
+    expect(readFileSync(path.join(workspace, "example.txt"), "utf8")).toBe("dirty working copy\n");
 
     const failed = await runEvidence(workspace, {
       artifact: request.artifact, command: ["/bin/sh", "-c", "exit 7"], timeout_ms: 5000,
@@ -298,15 +309,20 @@ test("CI check reports workspace errors with exit 4", () => {
 test("CI check cancels at timeout when no worker is running", () => {
   const { workspace, home, request } = fixture();
   const cli = path.resolve("dist/src/cli.js");
-  const run = spawnSync(process.execPath, [
+  const check = (...options: string[]) => spawnSync(process.execPath, [
     cli, "check", workspace,
     "--base", request.artifact.base_revision,
     "--target", request.artifact.target_revision,
-    "--timeout-ms", "300", "--json",
+    "--timeout-ms", "300", "--json", ...options,
   ], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 20_000 });
+  const run = check();
   expect(run.status).toBe(3);
-  expect(JSON.parse(run.stdout)).toMatchObject({
-    status: "cancelled", review_type: "code_review",
-  });
+  const first = JSON.parse(run.stdout);
+  expect(first).toMatchObject({ status: "cancelled", review_type: "code_review" });
+  expect(JSON.parse(check().stdout).review_id).toBe(first.review_id);
+  const rerun = check("--fresh");
+  expect(rerun.status).toBe(3);
+  expect(JSON.parse(rerun.stdout).review_id).not.toBe(first.review_id);
+  expect(check("--fresh", "--idempotency-key", "explicit").status).toBe(4);
 }, 20_000);
 

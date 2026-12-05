@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { freeze, submitSchema, type Reviewer } from "../src/contracts/review.js";
-import { review } from "../src/review/runner.js";
+import { freeze, submitSchema, type Reviewer } from "../../src/contracts/review.js";
+import { review } from "../../src/review/runner.js";
 import { cases } from "./cases.js";
 
 async function main() {

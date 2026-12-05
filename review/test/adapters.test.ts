@@ -8,15 +8,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, test } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../src/contracts/review.js";
-import { Queue, workerLock } from "../src/core/queue.js";
-import { reviewProfile } from "../src/review/runner.js";
-import { runProcess } from "../src/adapters/spawn.js";
-import { aggregate, type StoredResult } from "../src/review/aggregate.js";
-import { decide } from "../src/review/policy.js";
-import { normalizeProposalResult } from "../src/proposals/index.js";
-import { checkExitCode, parseCheckArgs } from "../src/ci/index.js";
-import { evidenceSandboxSupported, runEvidence } from "../src/evidence/index.js";
+import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../../src/contracts/review.js";
+import { Queue, workerLock } from "../../src/core/queue.js";
+import { reviewProfile } from "../../src/review/runner.js";
+import { runProcess } from "../../src/adapters/spawn.js";
+import { aggregate, type StoredResult } from "../../src/review/aggregate.js";
+import { decide } from "../../src/review/policy.js";
+import { normalizeProposalResult } from "../../src/proposals/index.js";
+import { checkExitCode, parseCheckArgs } from "../../src/ci/index.js";
+import { evidenceSandboxSupported, runEvidence } from "../../src/evidence/index.js";
 import { cases } from "../benchmark/cases.js";
 import { cleanupFixtures, fixture } from "./support.js";
 
@@ -145,7 +145,7 @@ test("watchdog keeps the review directory while its parent is alive", async () =
 
 test("Codex identity accepts recognized metadata and rejects blank or standalone diagnostics", async () => {
   const { workspace } = fixture();
-  const { runCodex } = await import("../src/adapters/codex.js");
+  const { runCodex } = await import("../../src/adapters/codex.js");
   const bin = path.join(workspace, "codex-stub");
   const invoke = (stdout: string, stderr: string, jsonMode: boolean) => {
     writeFileSync(bin, '#!/bin/sh\nprintf "%b" "$CODEX_STDOUT"\nprintf "%b" "$CODEX_STDERR" >&2\n', { mode: 0o700 });
@@ -199,7 +199,7 @@ test("Claude provider route metadata excludes the token", async () => {
     ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: "deepseek-flash",
     ANTHROPIC_UNRELATED: "ignored",
   }}));
-  const { loadClaudeProviderConfig, providerRoute } = await import("../src/adapters/claude.js");
+  const { loadClaudeProviderConfig, providerRoute } = await import("../../src/adapters/claude.js");
   const config = loadClaudeProviderConfig(settings);
   expect(config).toBeDefined();
   const route = providerRoute(config!);

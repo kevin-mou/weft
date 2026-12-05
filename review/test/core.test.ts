@@ -8,15 +8,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, test } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../src/contracts/review.js";
-import { Queue, workerLock } from "../src/core/queue.js";
-import { reviewProfile } from "../src/review/runner.js";
-import { runProcess } from "../src/adapters/spawn.js";
-import { aggregate, type StoredResult } from "../src/review/aggregate.js";
-import { decide } from "../src/review/policy.js";
-import { normalizeProposalResult } from "../src/proposals/index.js";
-import { checkExitCode, parseCheckArgs } from "../src/ci/index.js";
-import { evidenceSandboxSupported, runEvidence } from "../src/evidence/index.js";
+import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../../src/contracts/review.js";
+import { Queue, workerLock } from "../../src/core/queue.js";
+import { reviewProfile } from "../../src/review/runner.js";
+import { runProcess } from "../../src/adapters/spawn.js";
+import { aggregate, type StoredResult } from "../../src/review/aggregate.js";
+import { decide } from "../../src/review/policy.js";
+import { normalizeProposalResult } from "../../src/proposals/index.js";
+import { checkExitCode, parseCheckArgs } from "../../src/ci/index.js";
+import { evidenceSandboxSupported, runEvidence } from "../../src/evidence/index.js";
 import { cases } from "../benchmark/cases.js";
 import { cleanupFixtures, fixture } from "./support.js";
 
@@ -80,7 +80,7 @@ test("crash after spawn but before process registration fails closed", async () 
   const { workspace, home, request } = fixture();
   const { createHash } = await import("node:crypto");
   const { pathToFileURL } = await import("node:url");
-  const { groupAlive } = await import("../src/adapters/spawn.js");
+  const { groupAlive } = await import("../../src/adapters/spawn.js");
   const state = path.join(home, ".weft", createHash("sha256").update(realpathSync(workspace)).digest("hex"));
   const queue = new Queue(state, workspace);
   const handle = queue.submit(request);
@@ -146,7 +146,7 @@ test("custom criteria profiles are versioned and used by reviews", () => {
   const { workspace, state, request } = fixture();
   const queue = new Queue(state, workspace);
   try {
-    expect(queue.schemaVersion()).toBe(3);
+    expect(queue.schemaVersion()).toBe(4);
     const profile = queue.upsertProfile({
       profile_id: "docs_review",
       version: "docs-v1",
@@ -399,3 +399,75 @@ test("legacy single-job rows migrate to session/job storage", async () => {
     queue.close();
   }
 }, 10_000);
+
+test("retry preserves verification on successful sibling jobs and retains invalidated decisions", () => {
+  const { workspace, state, request } = fixture();
+  const queue = new Queue(state, workspace);
+  try {
+    const handle = queue.submit({ ...request, review_mode: "parallel_review", members: ["claude", "codex"] });
+    const first = queue.claim("w")!;
+    const result = normalizeResult(first.input, {
+      verdict: "fail", scope_note: "",
+      coverage: { checked_criteria: [], unchecked_criteria: [], inspected_artifacts: [], limitations: [] },
+      findings: ["first issue", "second issue"].map((title) => ({
+        category: "correctness", rule_id: "correctness", severity: "critical",
+        location: null, title, issue: title,
+        evidence: [{ type: "source_reference", reference: "example.txt" }],
+        confidence: "high", suggestion: "fix",
+      })),
+    });
+    queue.finish(first.job_id, first.attempt, "succeeded", null, result);
+    const second = queue.claim("w")!;
+    queue.finish(second.job_id, second.attempt, "failed", "TEST_FAILURE");
+    queue.resolve({
+      review_id: handle.review_id, decision: "warn", note: "Reviewed manually",
+      verified_findings: result.findings.map(({ finding_id }) => ({ job_id: first.job_id, finding_id })),
+    });
+    queue.retry({ review_id: handle.review_id, job_id: second.job_id });
+    const record = queue.get(handle.review_id);
+    expect(record.resolution).toBeNull();
+    expect(record.resolution_history).toMatchObject([{ note: "Reviewed manually", invalidated_at: expect.any(String) }]);
+    expect(record.jobs[0].result).toMatchObject({
+      findings: [{ verification_status: "verified" }, { verification_status: "verified" }],
+    });
+    const retried = queue.claim("w")!;
+    queue.finish(retried.job_id, retried.attempt, "succeeded", null, {
+      verdict: "pass", coverage: { checked_criteria: [], inspected_artifacts: [] }, findings: [],
+    });
+    expect(queue.get(handle.review_id).decision).toMatchObject({ final_decision: "require_review" });
+  } finally {
+    queue.close();
+  }
+});
+
+test("schema upgrade recalculates stored decisions using the corrected policy", async () => {
+  const { workspace, state, request } = fixture();
+  const queue = new Queue(state, workspace);
+  const handle = queue.submit(request);
+  const job = queue.claim("w")!;
+  queue.finish(job.job_id, job.attempt, "succeeded", null, {
+    verdict: "inconclusive", scope_note: "",
+    coverage: { checked_criteria: [], unchecked_criteria: [], inspected_artifacts: [], limitations: [] },
+    findings: [{ finding_id: "F-1", category: "correctness", severity: "minor", title: "example" }],
+  });
+  const original = queue.get(handle.review_id);
+  queue.close();
+
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path.join(state, "queue.sqlite"));
+  db.exec("DELETE FROM schema_migrations WHERE version = 4; INSERT OR IGNORE INTO schema_migrations VALUES (3, '2026-01-01');");
+  db.prepare("UPDATE reviews SET decision = ? WHERE review_id = ?")
+    .run(JSON.stringify({ decision: "pass_with_notes", final_decision: "pass_with_notes" }), handle.review_id);
+  db.close();
+
+  const upgraded = new Queue(state, workspace);
+  try {
+    expect(upgraded.schemaVersion()).toBe(4);
+    expect(upgraded.get(handle.review_id)).toMatchObject({
+      updated_at: original.updated_at,
+      decision: { decision: "incomplete", final_decision: "incomplete", policy_version: "1.1" },
+    });
+  } finally {
+    upgraded.close();
+  }
+});

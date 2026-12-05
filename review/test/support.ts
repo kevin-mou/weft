@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { submitSchema } from "../src/contracts/review.js";
+import { submitSchema } from "../../src/contracts/review.js";
 
 const temps: string[] = [];
 

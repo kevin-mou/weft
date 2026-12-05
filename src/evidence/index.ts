@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -32,13 +33,14 @@ function quote(value: string): string {
   return JSON.stringify(value);
 }
 
-function sandboxProfile(root: string, temp: string, bin: string): string {
+function sandboxProfile(root: string, temp: string, bin: string, source: string): string {
   const home = realpathSync(os.userInfo().homedir);
   return [
     "(version 1)",
     "(allow default)",
     `(deny file-read* (require-all (subpath ${quote(home)}) (require-not (subpath ${quote(root)})) (require-not (subpath ${quote(temp)})) (require-not (literal ${quote(bin)}))))`,
     `(deny file-write* (require-all (require-not (subpath ${quote(root)})) (require-not (subpath ${quote(temp)})) (require-not (literal "/dev/null"))))`,
+    `(deny file-read* (subpath ${quote(source)}))`,
     "(deny network*)",
   ].join("\n") + "\n";
 }
@@ -47,30 +49,48 @@ export async function runEvidence(workspace: string, request: EvidenceExecution)
   if (process.env.WEFT_ALLOW_EVIDENCE_EXEC !== "1") {
     throw new Error("Evidence execution is disabled; set WEFT_ALLOW_EVIDENCE_EXEC=1");
   }
-  const root = realpathSync(workspace);
-  const cwd = realpathSync(path.resolve(root, request.cwd ?? "."));
-  if (cwd !== root && !cwd.startsWith(root + path.sep)) {
-    throw new Error("Evidence cwd must stay inside the workspace");
-  }
-  const frozen = diffArtifact(workspace, request.artifact);
-  const bin = resolveCommand(request.command[0]);
+  const source = realpathSync(workspace);
+  const frozen = diffArtifact(source, request.artifact);
   const sandboxed = process.env.WEFT_EVIDENCE_SANDBOX === "1";
   if (sandboxed && !evidenceSandboxSupported()) {
     throw new Error("Evidence sandbox is only available on macOS");
   }
-  const temp = sandboxed ? mkdtempSync(path.join(realpathSync(os.tmpdir()), "weft-evidence-")) : undefined;
+  const temp = mkdtempSync(path.join(realpathSync(os.tmpdir()), "weft-evidence-"));
   try {
+    const root = path.join(temp, "snapshot");
+    mkdirSync(root);
+    const envForGit = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+    Object.assign(envForGit, {
+      GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_NO_REPLACE_OBJECTS: "1",
+    });
+    const git = (...args: string[]) => execFileSync("/usr/bin/git", [
+      "-C", root, "-c", "core.hooksPath=/dev/null", ...args,
+    ], { env: envForGit, timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] });
+    const target = request.artifact.target_revision;
+    git("init", "--quiet", "--object-format=" + (target.length === 64 ? "sha256" : "sha1"));
+    git("fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", source, target);
+    git("checkout", "--quiet", "--detach", target);
+    const candidate = path.resolve(root, request.cwd ?? ".");
+    if (candidate !== root && !candidate.startsWith(root + path.sep)) {
+      throw new Error("Evidence cwd must stay inside the snapshot workspace");
+    }
+    const cwd = realpathSync(candidate);
+    if (cwd !== root && !cwd.startsWith(root + path.sep)) {
+      throw new Error("Evidence cwd must stay inside the snapshot workspace");
+    }
+    const requestedBin = request.command[0];
+    const bin = requestedBin.includes("/") ? path.resolve(cwd, requestedBin) : resolveCommand(requestedBin);
     let command = bin;
     let args = request.command.slice(1);
-    let env = whitelistEnv({ TMPDIR: process.env.TMPDIR ?? "/tmp" });
+    let env = whitelistEnv({ TMPDIR: temp });
     if (sandboxed) {
-      const home = path.join(temp!, "home");
+      const home = path.join(temp, "home");
       mkdirSync(home);
-      const profile = path.join(temp!, "evidence.sbpl");
-      writeFileSync(profile, sandboxProfile(root, temp!, bin));
+      const profile = path.join(temp, "evidence.sbpl");
+      writeFileSync(profile, sandboxProfile(root, temp, bin, source));
       command = SANDBOX_EXEC;
       args = ["-f", profile, bin, ...args];
-      env = whitelistEnv({ HOME: home, TMPDIR: temp! });
+      env = whitelistEnv({ HOME: home, TMPDIR: temp });
     }
     const result = await runProcess({
       command,
@@ -100,6 +120,6 @@ export async function runEvidence(workspace: string, request: EvidenceExecution)
       details,
     };
   } finally {
-    if (temp) rmSync(temp, { recursive: true, force: true });
+    rmSync(temp, { recursive: true, force: true });
   }
 }

@@ -63,6 +63,7 @@ export interface ResolutionRow {
   decision: string | null;
   note: string;
   verified_findings: string;
+  invalidated_at: string | null;
   created_at: string;
 }
 

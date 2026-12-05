@@ -1,5 +1,5 @@
 node_modules/
 dist/
-tools/probes/work/
+review/probes/work/
 *.log
 .DS_Store

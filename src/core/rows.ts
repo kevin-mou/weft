@@ -35,10 +35,7 @@ export function attemptsFor(db: DatabaseSync, jobId: string): Attempt[] {
   }));
 }
 
-export function latestResolution(db: DatabaseSync, reviewId: string) {
-  const row = db.prepare("SELECT * FROM resolutions WHERE review_id = ? ORDER BY rowid DESC LIMIT 1")
-    .get(reviewId) as unknown as ResolutionRow | undefined;
-  if (!row) return null;
+function resolutionView(row: ResolutionRow) {
   return {
     resolution_id: row.resolution_id,
     review_id: row.review_id,
@@ -46,7 +43,20 @@ export function latestResolution(db: DatabaseSync, reviewId: string) {
     note: row.note,
     verified_findings: JSON.parse(row.verified_findings) as unknown,
     resolved_at: row.created_at,
+    invalidated_at: row.invalidated_at,
   };
+}
+
+export function resolutionHistory(db: DatabaseSync, reviewId: string) {
+  const rows = db.prepare("SELECT * FROM resolutions WHERE review_id = ? ORDER BY rowid DESC")
+    .all(reviewId) as unknown as ResolutionRow[];
+  return rows.map(resolutionView);
+}
+
+export function latestResolution(db: DatabaseSync, reviewId: string) {
+  const row = db.prepare("SELECT * FROM resolutions WHERE review_id = ? AND invalidated_at IS NULL ORDER BY rowid DESC LIMIT 1")
+    .get(reviewId) as unknown as ResolutionRow | undefined;
+  return row ? resolutionView(row) : null;
 }
 
 export function relationship(request: StoredRequest, reviewer: string): "same_tool" | "heterogeneous" | "independent" {
@@ -125,7 +135,7 @@ export function sessionStatus(jobs: JobRow[]): SessionStatus {
   return statuses.size === 1 ? [...statuses][0] as JobRow["status"] : "incomplete";
 }
 
-export function refreshReview(db: DatabaseSync, reviewId: string) {
+export function refreshReview(db: DatabaseSync, reviewId: string, updateTimestamp = true) {
   const jobs = jobRows(db, reviewId);
   if (jobs.length === 0) return;
   const status = sessionStatus(jobs);
@@ -167,6 +177,6 @@ export function refreshReview(db: DatabaseSync, reviewId: string) {
     }
     decision = JSON.stringify(record);
   }
-  db.prepare("UPDATE reviews SET status = ?, decision = ?, updated_at = ? WHERE review_id = ?")
-    .run(status, decision, new Date().toISOString(), reviewId);
+  db.prepare("UPDATE reviews SET status = ?, decision = ?, updated_at = COALESCE(?, updated_at) WHERE review_id = ?")
+    .run(status, decision, updateTimestamp ? new Date().toISOString() : null, reviewId);
 }

@@ -8,15 +8,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, test } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../src/contracts/review.js";
-import { Queue, workerLock } from "../src/core/queue.js";
-import { reviewProfile } from "../src/review/runner.js";
-import { runProcess } from "../src/adapters/spawn.js";
-import { aggregate, type StoredResult } from "../src/review/aggregate.js";
-import { decide } from "../src/review/policy.js";
-import { normalizeProposalResult } from "../src/proposals/index.js";
-import { checkExitCode, parseCheckArgs } from "../src/ci/index.js";
-import { evidenceSandboxSupported, runEvidence } from "../src/evidence/index.js";
+import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../../src/contracts/review.js";
+import { Queue, workerLock } from "../../src/core/queue.js";
+import { reviewProfile } from "../../src/review/runner.js";
+import { runProcess } from "../../src/adapters/spawn.js";
+import { aggregate, type StoredResult } from "../../src/review/aggregate.js";
+import { decide } from "../../src/review/policy.js";
+import { normalizeProposalResult } from "../../src/proposals/index.js";
+import { checkExitCode, parseCheckArgs } from "../../src/ci/index.js";
+import { evidenceSandboxSupported, runEvidence } from "../../src/evidence/index.js";
 import { cases } from "../benchmark/cases.js";
 import { cleanupFixtures, fixture } from "./support.js";
 
@@ -54,7 +54,7 @@ process.stdout.write(String(Boolean(${sample.check})));\n`);
 
 test.skipIf(!process.env.WEFT_LIVE_REVIEW)("live benchmark comparison covers every case", () => {
   const tsx = path.resolve("node_modules/tsx/dist/cli.mjs");
-  const run = spawnSync(process.execPath, [tsx, "benchmark/compare.ts"], {
+  const run = spawnSync(process.execPath, [tsx, "review/benchmark/compare.ts"], {
     cwd: process.cwd(), env: { ...process.env }, encoding: "utf8",
     timeout: 580_000, maxBuffer: 16 * 1024 * 1024,
   });

@@ -8,15 +8,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, test } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../src/contracts/review.js";
-import { Queue, workerLock } from "../src/core/queue.js";
-import { reviewProfile } from "../src/review/runner.js";
-import { runProcess } from "../src/adapters/spawn.js";
-import { aggregate, type StoredResult } from "../src/review/aggregate.js";
-import { decide } from "../src/review/policy.js";
-import { normalizeProposalResult } from "../src/proposals/index.js";
-import { checkExitCode, parseCheckArgs } from "../src/ci/index.js";
-import { evidenceSandboxSupported, runEvidence } from "../src/evidence/index.js";
+import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../../src/contracts/review.js";
+import { Queue, workerLock } from "../../src/core/queue.js";
+import { reviewProfile } from "../../src/review/runner.js";
+import { runProcess } from "../../src/adapters/spawn.js";
+import { aggregate, type StoredResult } from "../../src/review/aggregate.js";
+import { decide } from "../../src/review/policy.js";
+import { normalizeProposalResult } from "../../src/proposals/index.js";
+import { checkExitCode, parseCheckArgs } from "../../src/ci/index.js";
+import { evidenceSandboxSupported, runEvidence } from "../../src/evidence/index.js";
 import { cases } from "../benchmark/cases.js";
 import { cleanupFixtures, fixture } from "./support.js";
 
@@ -317,7 +317,7 @@ test.skipIf(!process.env.WEFT_LIVE_REVIEW)("worker cancellation, process lock, a
   const { workspace, home, request } = fixture();
   const cli = path.resolve("dist/src/cli.js");
   const { createHash } = await import("node:crypto");
-  const { groupAlive } = await import("../src/adapters/spawn.js");
+  const { groupAlive } = await import("../../src/adapters/spawn.js");
   const state = path.join(home, ".weft", createHash("sha256").update(realpathSync(workspace)).digest("hex"));
   const queue = new Queue(state, workspace);
   const start = () => {

@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { artifactSchema, diffArtifact, rereviewSchema, resolutionSchema, retrySchema, submitSchema } from "./contracts/review.js";
+import { registerGoals } from "./goals/gateway.js";
 import { Queue } from "./core/queue.js";
 import { compareSchema } from "./analysis/compare.js";
 import { statsSchema } from "./analysis/stats.js";
@@ -29,14 +30,14 @@ export async function gateway(workspace: string, state: string) {
     const { evidence_commands: commands, ...request } = data;
     if (commands.length === 0) return reply(queue.submit(request));
     const canonical = { ...request, evidence_commands: commands };
-    if (queue.hasKey(request.idempotency_key)) {
-      return reply(queue.submit(request, canonical));
-    }
+    if (request.evidence.length + commands.length > 20) throw new Error("At most 20 evidence records are allowed");
+    const reservation = queue.reserveEvidence(request, canonical);
+    if (reservation.existing) return reply(reservation.existing);
     const evidence = [...request.evidence];
     for (const command of commands) {
       evidence.push(await runEvidence(workspace, { artifact: request.artifact, ...command }));
     }
-    return reply(queue.submit({ ...request, evidence }, canonical));
+    return reply(queue.completeEvidence({ ...request, evidence }, canonical, reservation));
   });
   server.registerTool("weft.rereview", {
     description: "Review a new diff against the findings of a completed review.",
@@ -112,7 +113,8 @@ export async function gateway(workspace: string, state: string) {
     description: "Delete a database-backed Criteria Catalog profile.",
     inputSchema: profileDeleteSchema,
   }, (data) => reply(queue.deleteProfile(data)));
-  server.server.onclose = () => queue.close();
+  const closeGoals = registerGoals(server, "local");
+  server.server.onclose = () => { closeGoals(); queue.close(); };
   await server.connect(transport);
   process.stdin.once("end", () => { void server.close(); });
 }

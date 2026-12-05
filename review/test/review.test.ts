@@ -8,15 +8,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, test } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../src/contracts/review.js";
-import { Queue, workerLock } from "../src/core/queue.js";
-import { reviewProfile } from "../src/review/runner.js";
-import { runProcess } from "../src/adapters/spawn.js";
-import { aggregate, type StoredResult } from "../src/review/aggregate.js";
-import { decide } from "../src/review/policy.js";
-import { normalizeProposalResult } from "../src/proposals/index.js";
-import { checkExitCode, parseCheckArgs } from "../src/ci/index.js";
-import { evidenceSandboxSupported, runEvidence } from "../src/evidence/index.js";
+import { diffArtifact, freeze, normalizeResult, submitSchema, type PreviousFinding } from "../../src/contracts/review.js";
+import { Queue, workerLock } from "../../src/core/queue.js";
+import { reviewProfile } from "../../src/review/runner.js";
+import { runProcess } from "../../src/adapters/spawn.js";
+import { aggregate, type StoredResult } from "../../src/review/aggregate.js";
+import { decide } from "../../src/review/policy.js";
+import { normalizeProposalResult } from "../../src/proposals/index.js";
+import { checkExitCode, parseCheckArgs } from "../../src/ci/index.js";
+import { evidenceSandboxSupported, runEvidence } from "../../src/evidence/index.js";
 import { cases } from "../benchmark/cases.js";
 import { cleanupFixtures, fixture } from "./support.js";
 
@@ -696,3 +696,28 @@ test("stats summarize decisions, findings, evidence, and latency", () => {
   }
 }, 10_000);
 
+
+test("uncertain verdicts cannot release CI and verification stays at its reported severity", () => {
+  const baseFinding = {
+    finding_id: "F-1", category: "correctness", rule_id: "correctness",
+    location: { artifact_id: "snapshot", path: "example.txt", start_line: 1, end_line: 1 },
+    title: "Same finding", issue: "Same finding", severity: "minor" as const,
+    verification_status: "unverified" as const,
+  };
+  const job = (id: string, verdict: StoredResult["verdict"], findings: StoredResult["findings"]) => ({
+    job_id: id, reviewer: id, status: "succeeded", result: {
+      verdict, findings, coverage: { checked_criteria: [], unchecked_criteria: [], inspected_artifacts: [], limitations: [] },
+    },
+  });
+  for (const verdict of ["inconclusive", "abstain"] as const) {
+    const decision = decide(aggregate([job("one", verdict, []), job("two", "fail", [baseFinding])]));
+    expect(decision).toMatchObject({ decision: "incomplete", reason_codes: expect.arrayContaining(["INCONCLUSIVE_REVIEW"]) });
+    expect(checkExitCode({ status: "succeeded", decision })).toBe(3);
+  }
+  const aggregation = aggregate([
+    job("one", "fail", [{ ...baseFinding, severity: "critical" }]),
+    job("two", "fail", [{ ...baseFinding, verification_status: "verified" }]),
+  ]);
+  expect(aggregation.findings).toMatchObject([{ severity: "critical", verified: false }]);
+  expect(decide(aggregation)).toMatchObject({ decision: "require_review", reason_codes: ["UNVERIFIED_CRITICAL_FINDING"] });
+});

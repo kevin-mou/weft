@@ -24,6 +24,7 @@ import {
   latestResolution as loadLatestResolution,
   refreshReview as refreshReviewRow,
   relationship,
+  resolutionHistory,
   reviewRecord as loadReviewRecord,
   reviewRecordFromRow as loadReviewRecordFromRow,
   reviewRow as loadReviewRow,
@@ -113,9 +114,22 @@ export class Queue {
   schemaVersion(): number {
     return schemaVersion(this.db);
   }
-  private replayForKey(key: string, canonical: string) {
+  private replayForKey(key: string, canonical: string, token?: string) {
     const row = this.db.prepare("SELECT * FROM reviews WHERE key = ?").get(key) as unknown as ReviewRow | undefined;
-    if (!row) return undefined;
+    if (!row) {
+      const pending = this.db.prepare("SELECT request, token FROM evidence_submissions WHERE key = ?")
+        .get(key) as { request: string; token: string } | undefined;
+      if (pending && pending.request !== canonical) {
+        throw new Error("Idempotency key already used for a different request");
+      }
+      if (token !== undefined && pending?.token !== token) {
+        throw new Error("Evidence submission reservation is no longer active");
+      }
+      if (pending && token === undefined) {
+        throw new Error("Evidence submission is already reserved. Query again later; use a new key after an interrupted run.");
+      }
+      return undefined;
+    }
     if (row.request !== canonical) throw new Error("Idempotency key already used for a different request");
     return { ...this.handle(row), poll_after_ms: 3000 };
   }
@@ -134,9 +148,10 @@ export class Queue {
     input: ReviewInput,
     members: Reviewer[],
     parentReviewId: string | null,
+    token?: string,
   ) {
     return this.transaction(() => {
-      const concurrent = this.replayForKey(request.idempotency_key, canonical);
+      const concurrent = this.replayForKey(request.idempotency_key, canonical, token);
       if (concurrent) return concurrent;
       const id = randomUUID();
       const now = new Date().toISOString();
@@ -150,18 +165,37 @@ export class Queue {
           VALUES (?, ?, ?, 'queued', NULL, '[]', NULL, NULL, ?, ?)`)
           .run(randomUUID(), id, reviewer, now, now);
       }
+      if (token) {
+        this.db.prepare("DELETE FROM evidence_submissions WHERE key = ? AND token = ?")
+          .run(request.idempotency_key, token);
+      }
       return { ...this.handle(this.reviewRow(id)!), poll_after_ms: 3000 };
     });
   }
 
-  hasKey(key: string): boolean {
-    return this.db.prepare("SELECT 1 FROM reviews WHERE key = ?").get(key) !== undefined;
-  }
-
-  submit(value: unknown, canonicalValue?: unknown) {
+  reserveEvidence(value: unknown, canonicalValue: unknown) {
     const request = submitSchema.parse(value);
     validateRequest(request);
-    const canonical = JSON.stringify(canonicalValue ?? request);
+    const canonical = JSON.stringify(canonicalValue);
+    return this.transaction(() => {
+      const existing = this.replayForKey(request.idempotency_key, canonical);
+      if (existing) return { existing };
+      if (process.env.WEFT_ALLOW_EVIDENCE_EXEC !== "1") {
+        throw new Error("Evidence execution is disabled; set WEFT_ALLOW_EVIDENCE_EXEC=1");
+      }
+      const input = freeze(this.workspace, request, undefined, this.resolveProfile(request.review_profile));
+      this.validateEvidence(input);
+      const token = randomUUID();
+      this.db.prepare("INSERT INTO evidence_submissions (key, request, token) VALUES (?, ?, ?)")
+        .run(request.idempotency_key, canonical, token);
+      return { token, input };
+    });
+  }
+
+  submit(value: unknown) {
+    const request = submitSchema.parse(value);
+    validateRequest(request);
+    const canonical = JSON.stringify(request);
     const existing = this.replayForKey(request.idempotency_key, canonical);
     if (existing) return existing;
 
@@ -178,6 +212,13 @@ export class Queue {
     }
     this.validateEvidence(input);
     return this.storeReview(request, canonical, input, request.members, null);
+  }
+
+  completeEvidence(value: unknown, canonicalValue: unknown, reservation: { token: string; input: ReviewInput }) {
+    const request = submitSchema.parse(value);
+    const input = { ...reservation.input, evidence: request.evidence };
+    this.validateEvidence(input);
+    return this.storeReview(request, JSON.stringify(canonicalValue), input, request.members, null, reservation.token);
   }
 
   rereview(value: unknown) {
@@ -335,6 +376,7 @@ export class Queue {
       reason: single?.reason ?? null,
       decision: row.decision ? JSON.parse(row.decision) as unknown : null,
       resolution: this.latestResolution(id),
+      resolution_history: resolutionHistory(this.db, id),
       created_at: row.created_at,
       updated_at: row.updated_at,
     };
@@ -426,8 +468,9 @@ export class Queue {
         const finding = result.findings?.find((candidate) => candidate.finding_id === ref.finding_id);
         if (!finding) throw new Error(`Unknown finding: ${ref.finding_id}`);
         finding.verification_status = "verified";
+        job.result = JSON.stringify(result);
         this.db.prepare("UPDATE jobs SET result = ?, updated_at = ? WHERE job_id = ?")
-          .run(JSON.stringify(result), new Date().toISOString(), job.job_id);
+          .run(job.result, new Date().toISOString(), job.job_id);
       }
       this.db.prepare(`INSERT INTO resolutions
         (resolution_id, review_id, decision, note, verified_findings, created_at)
@@ -457,8 +500,9 @@ export class Queue {
           throw new Error(`Job ${job.job_id} is not failed or timed out`);
         }
       }
-      this.resetVerification(row.review_id);
       const now = new Date().toISOString();
+      this.db.prepare("UPDATE resolutions SET invalidated_at = ? WHERE review_id = ? AND invalidated_at IS NULL")
+        .run(now, row.review_id);
       for (const job of targets) {
         this.db.prepare(`UPDATE jobs SET status = 'queued', attempt_id = NULL,
           reason = NULL, result = NULL, updated_at = ? WHERE job_id = ?`)
@@ -515,26 +559,6 @@ export class Queue {
       }
       for (const reviewId of reviews) this.refreshReview(reviewId);
     });
-  }
-
-  private resetVerification(reviewId: string) {
-    for (const job of this.jobRows(reviewId)) {
-      if (!job.result) continue;
-      const result = JSON.parse(job.result) as { findings?: Array<{ verification_status?: string }> };
-      if (!Array.isArray(result.findings)) continue;
-      let touched = false;
-      for (const finding of result.findings) {
-        if (finding.verification_status === "verified") {
-          finding.verification_status = "unverified";
-          touched = true;
-        }
-      }
-      if (touched) {
-        this.db.prepare("UPDATE jobs SET result = ?, updated_at = ? WHERE job_id = ?")
-          .run(JSON.stringify(result), new Date().toISOString(), job.job_id);
-      }
-    }
-    this.db.prepare("DELETE FROM resolutions WHERE review_id = ?").run(reviewId);
   }
 
   private updateJob(job: JobRow, status: Outcome, reason: string | null, result?: unknown) {

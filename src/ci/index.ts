@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { reviewerSchema, revisionSchema, type Reviewer } from "../contracts/review.js";
 import { Queue } from "../core/queue.js";
@@ -31,8 +31,13 @@ function required(argv: string[], index: number, flag: string): string {
 export function parseCheckArgs(argv: string[]): CheckOptions {
   const values: Partial<Record<"base" | "target" | "mode" | "generator" | "members" | "profile" | "key" | "timeout", string>> = {};
   let json = false;
+  let fresh = false;
   for (let index = 0; index < argv.length; index++) {
     const flag = argv[index];
+    if (flag === "--fresh") {
+      fresh = true;
+      continue;
+    }
     if (flag === "--json") {
       json = true;
       continue;
@@ -75,9 +80,10 @@ export function parseCheckArgs(argv: string[]): CheckOptions {
   if (!Number.isSafeInteger(timeout_ms) || timeout_ms < 100 || timeout_ms > 3_600_000) {
     throw new Error("--timeout-ms must be between 100 and 3600000");
   }
-  const idempotency_key = values.key ?? "ci:" + createHash("sha256").update(JSON.stringify({
+  if (fresh && values.key !== undefined) throw new Error("--fresh cannot be combined with --idempotency-key");
+  const idempotency_key = values.key ?? (fresh ? "ci:run:" + randomUUID() : "ci:" + createHash("sha256").update(JSON.stringify({
     base_revision, target_revision, review_mode, generator, members, review_profile,
-  })).digest("hex").slice(0, 32);
+  })).digest("hex").slice(0, 32));
   return {
     base_revision, target_revision, review_mode, generator, members,
     review_profile, idempotency_key, timeout_ms, json,

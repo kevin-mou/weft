@@ -30,7 +30,7 @@ export interface Decision {
   enforcement_mode: "advisory";
   reason_codes: string[];
   human_review_required: boolean;
-  policy_version: "1.0";
+  policy_version: "1.1";
   evidence?: EvidenceSummary;
   prior_resolution?: PriorResolutionSummary;
 }
@@ -59,7 +59,7 @@ export function decide(aggregation: Aggregation, evidence: Evidence[] = []): Dec
   } : undefined;
   const base = {
     enforcement_mode: "advisory" as const,
-    policy_version: "1.0" as const,
+    policy_version: "1.1" as const,
     ...(priorResolution ? { prior_resolution: priorResolution } : {}),
   };
   const unresolved = (severity: Severity) =>
@@ -74,10 +74,19 @@ export function decide(aggregation: Aggregation, evidence: Evidence[] = []): Dec
     return [...codes];
   };
 
+  const verdicts = new Set(aggregation.jobs
+    .filter((job) => job.status === "succeeded" && job.verdict)
+    .map((job) => job.verdict));
   const finish = (decision: DecisionValue, reasons: string[], human: boolean): Decision => {
     let value = decision;
     let required = human;
     const codes = new Set(reasons);
+    if ((verdicts.has("inconclusive") || verdicts.has("abstain")) &&
+        ["pass", "pass_with_notes", "warn"].includes(value)) {
+      codes.add("INCONCLUSIVE_REVIEW");
+      value = "incomplete";
+      required = true;
+    }
     if (summary?.errors.length) {
       codes.add("EVIDENCE_ERROR");
       if (["pass", "pass_with_notes", "warn"].includes(value)) {
@@ -155,12 +164,6 @@ export function decide(aggregation: Aggregation, evidence: Evidence[] = []): Dec
     return finish("pass_with_notes", reasons, false);
   }
 
-  const verdicts = new Set(aggregation.jobs
-    .filter((job) => job.status === "succeeded" && job.verdict)
-    .map((job) => job.verdict));
-  if (verdicts.has("inconclusive") || verdicts.has("abstain")) {
-    return finish("incomplete", ["INCONCLUSIVE_REVIEW"], true);
-  }
   if (verdicts.has("fail")) {
     return finish("require_review", ["FAILED_WITHOUT_FINDINGS"], true);
   }

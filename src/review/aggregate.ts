@@ -221,7 +221,7 @@ function finalizeGroup(entries: Entry[], match: "rule_id" | "category_location" 
     rule_id: representative.rule_id,
     severity,
     severities,
-    verified: entries.some((entry) => entry.finding.verification_status === "verified"),
+    verified: entries.some(({ finding }) => finding.severity === severity && finding.verification_status === "verified"),
     title: representative.title,
     issue: representative.issue ?? "",
     suggestion: representative.suggestion ?? "",

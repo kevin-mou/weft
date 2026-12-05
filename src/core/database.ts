@@ -4,8 +4,9 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Submit } from "../contracts/review.js";
 import type { Attempt } from "./types.js";
+import { refreshReview } from "./rows.js";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 interface LegacyRow {
   review_id: string;
@@ -39,9 +40,14 @@ export function openDatabase(state: string): DatabaseSync {
   mkdirSync(state, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path.join(state, "queue.sqlite"));
   db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
-  backupBeforeMigration(db, state);
-  migrate(db);
-  return db;
+  try {
+    backupBeforeMigration(db, state);
+    migrate(db);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 export function transaction<T>(db: DatabaseSync, action: () => T): T {
@@ -140,9 +146,15 @@ function migrate(db: DatabaseSync) {
         decision TEXT,
         note TEXT NOT NULL DEFAULT '',
         verified_findings TEXT NOT NULL DEFAULT '[]',
+        invalidated_at TEXT,
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS resolutions_review ON resolutions(review_id);
+      CREATE TABLE IF NOT EXISTS evidence_submissions (
+        key TEXT PRIMARY KEY,
+        request TEXT NOT NULL,
+        token TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS profiles (
         profile_id TEXT PRIMARY KEY,
         version TEXT NOT NULL,
@@ -159,7 +171,14 @@ function migrate(db: DatabaseSync) {
       db.exec("ALTER TABLE reviews ADD COLUMN parent_review_id TEXT");
     }
     if (tables.has("reviews_v1")) migrateLegacy(db);
-    if (currentVersion < SCHEMA_VERSION) migrateAttempts(db);
+    if (currentVersion < 3) migrateAttempts(db);
+    if (!columns(db, "resolutions").includes("invalidated_at")) {
+      db.exec("ALTER TABLE resolutions ADD COLUMN invalidated_at TEXT");
+    }
+    if (currentVersion < 4) {
+      const completed = db.prepare("SELECT review_id FROM reviews WHERE decision IS NOT NULL").all();
+      for (const { review_id } of completed) refreshReview(db, String(review_id), false);
+    }
     db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)")
       .run(SCHEMA_VERSION, new Date().toISOString());
   });

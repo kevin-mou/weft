@@ -4,18 +4,30 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { goalGateway } from "./goals/gateway.js";
 import { gateway } from "./gateway.js";
 import { Queue } from "./core/queue.js";
 import { worker } from "./core/worker.js";
 import { checkSummary, parseCheckArgs, runCheck } from "./ci/index.js";
+import { isV1Command, runV1 } from "./v1/commands.js";
 
 const PROFILE_MODES = ["profiles", "profile-upsert", "profile-delete"];
 
 async function main() {
   const [mode, workspaceArg, ...rest] = process.argv.slice(2);
+  if (isV1Command(mode)) {
+    process.exitCode = await runV1(process.argv.slice(2));
+    return;
+  }
+  if (mode === "goals") {
+    if (rest.length || (workspaceArg && !["--channel", "--chatgpt"].includes(workspaceArg))) {
+      throw new Error("Usage: weft goals [--channel|--chatgpt]");
+    }
+    return goalGateway(workspaceArg === "--channel" ? "channel" : workspaceArg === "--chatgpt" ? "chatgpt" : "local");
+  }
   const allowsOptions = mode === "check" || PROFILE_MODES.includes(mode);
   if (!["gateway", "worker", "check", ...PROFILE_MODES].includes(mode) || !workspaceArg || (!allowsOptions && rest.length)) {
-    throw new Error("Usage: weft <gateway|worker> <workspace> | weft check <workspace> [options] | weft <profiles|profile-upsert|profile-delete> <workspace> [options]");
+    throw new Error("Usage: weft goals [--channel|--chatgpt] | weft <gateway|worker> <workspace> | weft check <workspace> [options] | weft <profiles|profile-upsert|profile-delete> <workspace> [options]");
   }
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   const workspace = realpathSync(execFileSync("/usr/bin/git", ["-C", workspaceArg, "rev-parse", "--show-toplevel"], {

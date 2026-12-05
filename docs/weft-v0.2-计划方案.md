@@ -207,7 +207,7 @@ Gateway 在同一事务中保存冻结输入和排队任务，提交事务后返
 
 `weft.compare` 接收两个已完成审查的 `review_id`，输出 finding 级版本差异与决策变化；`weft.stats` 汇总当前 workspace 的质量指标，支持 `since` 与 `review_profile` 过滤。两者只读取已保存的 decision、result 与 Attempt，不新增持久化表。
 
-`weft.run_evidence` 仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行本地命令，捕获退出状态与有限输出，返回带冻结 diff 摘要的 evidence；调用方可将结果传给 `weft.submit`，也可使用 `weft.submit` 的 `evidence_commands` 在冻结前自动执行。设置 `WEFT_EVIDENCE_SANDBOX=1` 时在 macOS 上使用 Seatbelt：拒绝读取宿主 home（workspace 与私有临时目录除外）、拒绝 workspace/临时目录之外的写入并拒绝网络；默认关闭，需要网络或外部临时写入的测试应保持关闭。它不替代隔离审查。
+`weft.run_evidence` 仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在目标提交的临时 Git 快照中运行本地命令，捕获退出状态与有限输出，返回带冻结 diff 摘要的 evidence；调用方可将结果传给 `weft.submit`，也可使用 `weft.submit` 的 `evidence_commands` 在排队前自动执行。设置 `WEFT_EVIDENCE_SANDBOX=1` 时在 macOS 上使用 Seatbelt：拒绝读取宿主 home（快照与私有临时目录除外）、拒绝 快照/临时目录之外的写入并拒绝网络；默认关闭，需要网络或外部临时写入的测试应保持关闭。它不替代隔离审查。
 
 `weft.upsert_profile` 管理数据库中的自定义 Criteria profile，`weft.list_profiles` 列出完整内容，`weft.delete_profile` 删除自定义 profile；内置 profile 不可覆盖或删除。`weft.get_capabilities` 返回内置与自定义 profile、source 与 `schema_version`。
 
@@ -433,7 +433,7 @@ Phase 2 聚合匹配键：`artifact_id + rule_id/category + location_overlap`；
   "enforcement_mode": "advisory",
   "reason_codes": ["UNVERIFIED_CRITICAL_FINDING"],
   "human_review_required": true,
-  "policy_version": "1.0",
+  "policy_version": "1.1",
   "prior_resolution": { "total": 1, "fixed": 0, "open": 1, "uncertain": 0, "conflicted": 0 }
 }
 ```
@@ -459,7 +459,7 @@ Phase 2 聚合匹配键：`artifact_id + rule_id/category + location_overlap`；
 | 5 | 环境变量隔离 | 在 Worker 环境设置白名单外的哨兵变量，探针直接检查实际子进程环境 | 子进程环境不含哨兵变量 |
 | 6 | 不继承宿主配置 | 在宿主配置放置测试指令和工具，检查 CLI 实际加载的配置及可用工具 | 测试指令和工具未被加载 |
 
-**Phase 0 实测（2026-11-30，详见 `tools/probes/report/phase0-report.md`）**：必测项 20/20 PASS。确定性隔离探针以正式启动配置（外层 `sandbox-exec` + 系统 PATH + 托管 CODEX_HOME）在两个适配器上验证：写入拒绝、宿主路径读取拒绝、PATH 净化、环境白名单与宿主配置不可读均 PASS。Claude 适配器经 cc-switch 路由到 `deepseek-flash`（本地代理 `127.0.0.1:15721`）：适配器仅从 `~/.claude/settings.json` 的 `env` 白名单注入 `ANTHROPIC_*` 变量，令牌不落盘；CLI 元数据报告模型别名 `claude-sonnet-5`，实际路由模型以提供商配置为准，两者均记入审计元数据。Codex 0.171.0-alpha.13.2 的结构化输出与模型身份（banner，`gpt-6.2-sol`）通过；仅靠 `--ignore-user-config` 的 flags-only 配置不可靠（P6a 为信息性探针）。外层包装会使 codex 内部命令沙箱无法应用，审查会话不能执行命令，符合纯审查定位。Codex 测试凭据由 `WEFT_TEST_CODEX_AUTH_FILE` 显式提供，仅复制到工程外私有临时目录并在运行后清理。
+**Phase 0 实测（2026-11-30，详见 `review/probes/report/phase0-report.md`）**：必测项 20/20 PASS。确定性隔离探针以正式启动配置（外层 `sandbox-exec` + 系统 PATH + 托管 CODEX_HOME）在两个适配器上验证：写入拒绝、宿主路径读取拒绝、PATH 净化、环境白名单与宿主配置不可读均 PASS。Claude 适配器经 cc-switch 路由到 `deepseek-flash`（本地代理 `127.0.0.1:15721`）：适配器仅从 `~/.claude/settings.json` 的 `env` 白名单注入 `ANTHROPIC_*` 变量，令牌不落盘；CLI 元数据报告模型别名 `claude-sonnet-5`，实际路由模型以提供商配置为准，两者均记入审计元数据。Codex 0.171.0-alpha.13.2 的结构化输出与模型身份（banner，`gpt-6.2-sol`）通过；仅靠 `--ignore-user-config` 的 flags-only 配置不可靠（P6a 为信息性探针）。外层包装会使 codex 内部命令沙箱无法应用，审查会话不能执行命令，符合纯审查定位。Codex 测试凭据由 `WEFT_TEST_CODEX_AUTH_FILE` 显式提供，仅复制到工程外私有临时目录并在运行后清理。
 
 未达到隔离验收的适配器仅用于无敏感信息的样例，补足隔离后再接入真实项目。
 
@@ -487,7 +487,7 @@ Worker 设置执行超时，并在超时或取消时以进程组为单位终止�
 
 Phase 2 已接收外部 CI 或调用方提交的证据，记录类型、状态（pass / fail / error / skipped）、工具版本、产物指纹与执行时间。`artifact_digest` 必须等于冻结 diff 的 `content_digest`（可用 `weft.digest` 获取），否则拒绝提交；证据随冻结输入保存。`fail` / `error` 证据进入门禁（`EVIDENCE_FAILED` / `EVIDENCE_ERROR`）。
 
-`weft.run_evidence` 提供受控的本地执行入口：仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在 workspace 内运行命令，使用净化环境与超时/进程组清理，返回 evidence 记录。设置 `WEFT_EVIDENCE_SANDBOX=1` 时在 macOS 上使用 Seatbelt 拒绝宿主 home 读取、workspace/临时目录之外的写入及网络；默认关闭以兼容需要网络的检查。`weft.submit` 的 `evidence_commands` 在首次冻结前自动执行同一 runner，并把结果并入 evidence；同一幂等键重放不会重复执行。它不会绕过人工决定是否提交，命令输出写入 evidence `details` 前截断到 4000 字符。该入口的沙箱默认关闭；未启用时只应运行可信命令，启用 `WEFT_EVIDENCE_SANDBOX=1` 后按上述 Seatbelt 规则限制；审查适配器仍保持不能执行命令的隔离定位。
+`weft.run_evidence` 提供受控的本地执行入口：仅在 Gateway 设置 `WEFT_ALLOW_EVIDENCE_EXEC=1` 时启用，按 argv 数组在目标提交的临时 Git 快照中运行命令，使用净化环境与超时/进程组清理，返回 evidence 记录。设置 `WEFT_EVIDENCE_SANDBOX=1` 时在 macOS 上使用 Seatbelt 拒绝宿主 home 读取、快照/临时目录之外的写入及网络；默认关闭以兼容需要网络的检查。`weft.submit` 的 `evidence_commands` 在排队前自动执行同一 runner，并把结果并入 evidence；提交在执行证据命令前原子预留幂等键。同一键在执行期间拒绝并发提交，完成后重放结果。中断后无审查记录时使用新键。它不会绕过人工决定是否提交，命令输出写入 evidence `details` 前截断到 4000 字符。该入口的沙箱默认关闭；未启用时只应运行可信命令，启用 `WEFT_EVIDENCE_SANDBOX=1` 后按上述 Seatbelt 规则限制；审查适配器仍保持不能执行命令的隔离定位。
 
 ---
 
@@ -569,7 +569,7 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 默认可选 `code_revi
 - 事实冲突：同一位置/规则下文本相似度低于 0.2 的双方 finding 不合并，进入 `factual_conflicts`，门禁提升为 `require_review`；该分类是启发式候选，需人工复核。
 - Session/Job 两层存储与独立 `attempts` 表：启动时从旧 `jobs.attempts` JSON 迁移；恢复使用表中的进程组与启动时间，运行时不再依赖 JSON 历史。
 - 建议性门禁：已验证 critical → `block`（建议），未验证 critical 或 verdict 冲突 → `require_review`，未验证 major → `warn`，minor → `pass_with_notes`，必要审查失败/超时/无效或结论 inconclusive → `incomplete`；`enforcement_mode` 固定 `advisory`，Decision 中携带聚合结果。
-- 证据关联：`weft.digest` 生成 diff 摘要，`weft.submit` 校验 evidence 的 `artifact_digest` 并随冻结输入保存，`evidence_commands` 可在冻结前自动执行命令并合并 evidence；`fail` / `error` 证据分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`。`weft.run_evidence` 供单独执行/预览；设置 `WEFT_EVIDENCE_SANDBOX=1` 时使用 Seatbelt 限制宿主 home 与网络。
+- 证据关联：`weft.digest` 生成 diff 摘要，`weft.submit` 校验 evidence 的 `artifact_digest` 并随冻结输入保存，`evidence_commands` 可在排队前自动执行命令并合并 evidence；`fail` / `error` 证据分别触发 `EVIDENCE_FAILED` / `EVIDENCE_ERROR`。`weft.run_evidence` 供单独执行/预览；设置 `WEFT_EVIDENCE_SANDBOX=1` 时使用 Seatbelt 限制宿主 home 与网络。
 - Criteria Catalog：内置 `code_review` / `security_review` 两个 profile；`weft.list_profiles` / `weft.upsert_profile` / `weft.delete_profile` 及对应 CLI 管理数据库自定义 profile，`weft.get_capabilities` 返回来源与 `schema_version`；`schema_migrations` 记录 DB schema 版本。
 - 人工裁决与重试：`weft.submit_resolution` 记录人工决策并将指定 finding 标记为 verified，Decision 增加 `human_resolution` 与 `final_decision`；`weft.retry` 对失败/超时 Job 重新排队并保留 Attempt 历史。
 - 基准与默认测试：对照脚本扩充到 10 个案例；默认测试验证每个案例的基线/目标 oracle，并覆盖并行聚合、语义匹配与语料、事实冲突、门禁分支、证据/profile、人工裁决、重试、独立 Attempt 迁移、证据执行/沙箱、运行时 profile 与旧库迁移；live 用例验证两个真实适配器的并行、定向复审、提案比较，以及完整基准对比。
@@ -603,7 +603,7 @@ Phase 2 提供内置 Criteria Catalog：`review_profile` 默认可选 `code_revi
 
 - 直接向 workspace 的 SQLite 队列提交一次 code review 并等待终态；要求已有 `weft worker` 运行，检查本身不启动 Worker。
 - `--base` / `--target` 必填；支持 `--mode`、`--generator`、`--members`、`--profile`、`--idempotency-key`、`--timeout-ms` 与 `--json`。默认 `cross_review`、`generator=claude`、`members=codex`，默认幂等键由输入派生。
-- 退出码：`pass` / `pass_with_notes` / `warn` → 0，`block` → 1，`require_review` → 2，`incomplete`、失败或超时 → 3，参数/认证/提交错误 → 4；超时会取消审查。`enforcement_mode` 仍为 advisory，CI 或人类决定是否实际阻断。
+- 退出码：`pass` / `pass_with_notes` / `warn` → 0，`block` → 1，`require_review` → 2，`incomplete`、失败或超时 → 3，参数/认证/提交错误 → 4；超时会取消审查。使用 `--fresh` 可重新发起，显式幂等键仍可用于重放。`enforcement_mode` 仍为 advisory，CI 或人类决定是否实际阻断。
 
 Phase 3 计划内功能已交付；后续质量改进项（语义匹配、`FACTUAL_CONFLICT`、基准扩充、独立 Attempt 表、显式证据执行、运行时 Catalog 与 schema 版本）也已完成。
 
