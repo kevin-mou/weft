@@ -61,7 +61,7 @@ async function fixture() {
   const claude = await newContext(socket);
   const dave = await newContext(socket);
   const goal = await api(socket, codex, "goal.create", { title: "UI 观察目标", name: "codex", key: "g1" });
-  await api(socket, claude, "goal.join", { goal_id: goal.goal_id, name: "claude" });
+  await api(socket, claude, "goal.join", { goal_id: goal.goal_id, name: "claude", session_id: "claude-session-1" });
   const sent = await api(socket, codex, "task.send", {
     goal_id: goal.goal_id, to: "claude", instruction: "写一段结果", key: "t1",
   });
@@ -96,8 +96,10 @@ test("v1 ui: 只读 API 提供 goals、成员、任务与事件", async () => {
   expect(members.status).toBe(200);
   expect(members.body.viewer).toMatchObject({ name: "codex" });
   expect(members.body.members.map((entry: any) => entry.name).sort()).toEqual(["claude", "codex"]);
-  expect(members.body.members.find((entry: any) => entry.name === "codex")).toMatchObject({ creator: true });
-  expect(members.body.members.find((entry: any) => entry.name === "claude")).toMatchObject({ creator: false });
+  expect(members.body.members.find((entry: any) => entry.name === "codex")).toMatchObject({ creator: true, session_id: null });
+  expect(members.body.members.find((entry: any) => entry.name === "claude")).toMatchObject({
+    creator: false, session_id: "claude-session-1",
+  });
 
   const tasks = await get(ui, `/api/goals/${f.goalId}/tasks`);
   expect(tasks.status).toBe(200);

@@ -141,7 +141,7 @@ export async function createUiServer(options: UiOptions = {}): Promise<UiHandle>
 /** Foreground `weft ui`; prints the tokenized URL and waits for Ctrl-C. */
 export async function runUi(options: UiOptions = {}): Promise<void> {
   const handle = await createUiServer(options);
-  process.stderr.write(`weft ui: ${handle.url}（Ctrl-C 停止）\n`);
+  process.stderr.write(`weft ui: ${handle.url}\n（按 Ctrl-C 停止）\n`);
   await new Promise<void>((resolve) => {
     const stop = () => {
       void handle.close().finally(resolve);

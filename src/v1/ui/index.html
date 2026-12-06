@@ -152,7 +152,10 @@
   <div id="taskDetail"></div>
 </dialog>
 <script>
-  const token = new URLSearchParams(location.search).get("token") || "";
+  const rawToken = new URLSearchParams(location.search).get("token") || "";
+  // A copied terminal line can append Chinese hint text to the URL. fetch
+  // rejects non-Latin-1 header values before sending, so keep only ASCII.
+  const token = /^[A-Za-z0-9_-]+$/.test(rawToken) ? rawToken : "";
   if (token) history.replaceState(null, "", location.pathname);
 
   const $ = (selector) => document.querySelector(selector);
@@ -306,9 +309,10 @@
   function membersView(data) {
     const members = data.members || [];
     if (!members.length) return '<div class="empty">还没有成员</div>';
-    return `<table><thead><tr><th>成员</th><th>加入时间</th><th>成员 ID</th><th></th></tr></thead><tbody>
+    return `<table><thead><tr><th>成员</th><th>会话</th><th>加入时间</th><th>成员 ID</th><th></th></tr></thead><tbody>
       ${members.map((member) => `<tr>
         <td><strong>${esc(member.name)}</strong></td>
+        <td class="mono muted">${esc(member.session_id || "—")}</td>
         <td class="muted">${esc(time(member.joined_at))}</td>
         <td class="mono muted">${esc(member.member_id)}</td>
         <td>${member.creator ? tag("creator") : ""}</td>
@@ -430,8 +434,10 @@
     }
   }
 
-  if (!token) {
+  if (!rawToken) {
     banner("URL 缺少访问令牌。请使用 <code>weft ui</code> 在终端打印的完整地址打开页面。");
+  } else if (!token) {
+    banner("访问令牌包含非 ASCII 字符，通常是复制 URL 时带入了地址后面的提示文字。请只复制 <code>weft ui</code> 打印的地址；或重新启动 <code>weft ui</code> 获取新地址。");
   } else {
     refresh();
     setInterval(() => void refresh(), 3_000);

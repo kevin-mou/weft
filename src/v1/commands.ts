@@ -23,8 +23,8 @@ const USAGE = `用法：
   weft migrate legacy --db <旧库路径> [--source-id <标识>] [--dry-run] [--json]
   weft status [--goal GOAL_ID] [--json]
   weft goal list [--json]
-  weft goal create "<title>" --as <name> --key <key> [--json]
-  weft goal join <goal_id> --as <name> [--recover] [--json]
+  weft goal create "<title>" --as <name> --key <key> [--session <id>] [--json]
+  weft goal join <goal_id> --as <name> [--session <id>] [--recover] [--json]
   weft goal use <goal_id> [--json]
   weft task send --to <name> --text <指令> --key <key> [--input ARTIFACT_ID] [--json]
   weft task create --file <计划.json> --key <key> [--json]
@@ -441,42 +441,56 @@ async function goalList(args: string[]): Promise<number> {
   return 0;
 }
 
+function sessionIdOf(parsed: Parsed): string | undefined {
+  const explicit = parsed.values.get("session");
+  const text = (explicit !== undefined ? explicit : process.env.WEFT_SESSION_ID)?.trim();
+  return text ? text : undefined;
+}
+
 async function goalCreate(args: string[]): Promise<number> {
-  const usage = 'weft goal create "<title>" --as <name> --key <key> [--json]';
-  const parsed = parse(args, { values: ["as", "key"] });
+  const usage = 'weft goal create "<title>" --as <name> --key <key> [--session <id>] [--json]';
+  const parsed = parse(args, { values: ["as", "key", "session"] });
   const [title] = requirePositional(parsed, 1, usage);
   const name = required(parsed, "as", usage);
   const key = required(parsed, "key", usage);
+  const sessionId = sessionIdOf(parsed);
   const file = requireContextPath(parsed.values.get("context"));
   const { data } = await ensureContext(file);
-  const result = (await call("goal.create", { auth: authOf(data), payload: { title, name, key } })) as {
-    goal_id: string; member_id: string; member_name: string; title: string;
-  };
+  const result = (await call("goal.create", {
+    auth: authOf(data),
+    payload: { title, name, key, ...(sessionId !== undefined && { session_id: sessionId }) },
+  })) as { goal_id: string; member_id: string; member_name: string; title: string; session_id: string | null };
   writeContext(file, { ...data, current_goal_id: result.goal_id });
   if (parsed.flags.has("json")) {
     emitJson(result);
   } else {
-    process.stdout.write(`已创建 Goal ${result.goal_id}「${result.title}」，成员 ${result.member_name}。\n`);
+    const session = result.session_id ? `，会话 ${result.session_id}` : "";
+    process.stdout.write(`已创建 Goal ${result.goal_id}「${result.title}」，成员 ${result.member_name}${session}。\n`);
   }
   return 0;
 }
 
 async function goalJoin(args: string[]): Promise<number> {
-  const usage = "weft goal join <goal_id> --as <name> [--recover] [--json]";
-  const parsed = parse(args, { values: ["as"], flags: ["recover"] });
+  const usage = "weft goal join <goal_id> --as <name> [--session <id>] [--recover] [--json]";
+  const parsed = parse(args, { values: ["as", "session"], flags: ["recover"] });
   const [goalId] = requirePositional(parsed, 1, usage);
   const name = required(parsed, "as", usage);
+  const sessionId = sessionIdOf(parsed);
   const file = requireContextPath(parsed.values.get("context"));
   const { data } = await ensureContext(file);
   const result = (await call("goal.join", {
     auth: authOf(data),
-    payload: { goal_id: goalId, name, recover: parsed.flags.has("recover") },
-  })) as { goal_id: string; member_id: string; member_name: string };
+    payload: {
+      goal_id: goalId, name, recover: parsed.flags.has("recover"),
+      ...(sessionId !== undefined && { session_id: sessionId }),
+    },
+  })) as { goal_id: string; member_id: string; member_name: string; session_id: string | null };
   writeContext(file, { ...data, current_goal_id: result.goal_id });
   if (parsed.flags.has("json")) {
     emitJson(result);
   } else {
-    process.stdout.write(`已加入 Goal ${result.goal_id}，成员 ${result.member_name}。\n`);
+    const session = result.session_id ? `，会话 ${result.session_id}` : "";
+    process.stdout.write(`已加入 Goal ${result.goal_id}，成员 ${result.member_name}${session}。\n`);
   }
   return 0;
 }

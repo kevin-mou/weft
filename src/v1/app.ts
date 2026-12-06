@@ -12,6 +12,7 @@ const MAX_TITLE = 200;
 const MAX_KEY = 100;
 const MAX_INSTRUCTION = 16_000;
 const MAX_REASON = 1_000;
+const MAX_SESSION = 200;
 const MAX_ARTIFACT = 1_000_000;
 const MAX_WAIT_MS = 300_000;
 const INBOX_PAGE = 100;
@@ -25,7 +26,10 @@ type Payload = Record<string, unknown>;
 
 type ContextRow = { id: string; credential_hash: string; revoked_at: string | null };
 type GoalRow = { id: string; title: string; creator_member_id: string; created_at: string };
-type MemberRow = { id: string; goal_id: string; name: string; context_id: string; created_at: string; revoked_at: string | null };
+type MemberRow = {
+  id: string; goal_id: string; name: string; context_id: string; session_id: string | null;
+  created_at: string; revoked_at: string | null;
+};
 type TaskRow = {
   id: string; goal_id: string; sender_member_id: string; title: string | null;
   instruction: string; plan: string | null;
@@ -78,6 +82,7 @@ const SCHEMA = `
     goal_id TEXT NOT NULL REFERENCES goals(id),
     name TEXT NOT NULL,
     context_id TEXT NOT NULL REFERENCES contexts(id),
+    session_id TEXT,
     created_at TEXT NOT NULL,
     revoked_at TEXT
   );
@@ -199,6 +204,7 @@ export function openWeftDatabase(home: string): DatabaseSync {
     ["attempts", "decision", "decision TEXT"],
     ["attempts", "receipt", "receipt TEXT"],
     ["mailbox", "round", "round INTEGER"],
+    ["members", "session_id", "session_id TEXT"],
   ] as const) {
     const columns = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
     if (!columns.some((entry) => entry.name === column)) {
@@ -355,19 +361,31 @@ export class Weft {
     const title = readText(payload.title, "title", MAX_TITLE);
     const name = readName(payload.name);
     const key = readText(payload.key, "key", MAX_KEY);
+    const sessionId = readSession(payload.session_id);
     const canonical = JSON.stringify({ title, name });
     const scope = `ctx:${ctx.id}|goal.create|${key}`;
     return this.tx(() => {
       const hit = this.idemGet(scope);
-      if (hit) return this.idemReplay(hit, canonical, key, "创建请求");
+      if (hit) {
+        const result = this.idemReplay(hit, canonical, key, "创建请求") as {
+          goal_id: string; member_id: string; member_name: string; title: string;
+        };
+        if (sessionId !== undefined) {
+          this.db.prepare("UPDATE members SET session_id=? WHERE id=?").run(sessionId, result.member_id);
+        }
+        const row = this.db.prepare("SELECT session_id FROM members WHERE id=?").get(result.member_id) as unknown as {
+          session_id: string | null;
+        } | undefined;
+        return { ...result, session_id: row?.session_id ?? null };
+      }
       const goalId = newId();
       const memberId = newId();
       const at = nowISO();
       this.db.prepare("INSERT INTO goals (id, title, creator_member_id, created_at) VALUES (?, ?, ?, ?)")
         .run(goalId, title, memberId, at);
-      this.db.prepare("INSERT INTO members (id, goal_id, name, context_id, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, NULL)")
-        .run(memberId, goalId, name, ctx.id, at);
-      const result = { goal_id: goalId, member_id: memberId, member_name: name, title };
+      this.db.prepare("INSERT INTO members (id, goal_id, name, context_id, session_id, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)")
+        .run(memberId, goalId, name, ctx.id, sessionId ?? null, at);
+      const result = { goal_id: goalId, member_id: memberId, member_name: name, title, session_id: sessionId ?? null };
       this.idemPut(scope, canonical, result);
       return result;
     });
@@ -398,9 +416,9 @@ export class Weft {
     const goalId = readText(payload.goal_id, "goal_id", MAX_KEY);
     const viewer = this.memberIn(ctx.id, goalId);
     const goal = this.goal(goalId);
-    const rows = this.db.prepare(`SELECT id, name, created_at FROM members
+    const rows = this.db.prepare(`SELECT id, name, created_at, session_id FROM members
       WHERE goal_id=? AND revoked_at IS NULL ORDER BY created_at ASC, name ASC`).all(goalId) as unknown as Array<{
-        id: string; name: string; created_at: string;
+        id: string; name: string; created_at: string; session_id: string | null;
       }>;
     return {
       goal: { goal_id: goal.id, title: goal.title, created_at: goal.created_at },
@@ -409,6 +427,7 @@ export class Weft {
         member_id: row.id,
         name: row.name,
         joined_at: row.created_at,
+        session_id: row.session_id,
         creator: row.id === goal.creator_member_id,
       })),
     };
@@ -502,11 +521,20 @@ export class Weft {
     const goalId = readText(payload.goal_id, "goal_id", MAX_KEY);
     const name = readName(payload.name);
     const recover = payload.recover === true;
+    const sessionId = readSession(payload.session_id);
     return this.tx(() => {
       const goal = this.goal(goalId);
       const existing = this.db.prepare("SELECT * FROM members WHERE goal_id=? AND context_id=? AND revoked_at IS NULL")
         .get(goalId, ctx.id) as unknown as MemberRow | undefined;
-      if (existing) return { goal_id: goal.id, member_id: existing.id, member_name: existing.name };
+      if (existing) {
+        if (sessionId !== undefined && existing.session_id !== sessionId) {
+          this.db.prepare("UPDATE members SET session_id=? WHERE id=?").run(sessionId, existing.id);
+        }
+        return {
+          goal_id: goal.id, member_id: existing.id, member_name: existing.name,
+          session_id: sessionId ?? existing.session_id,
+        };
+      }
       const taken = this.db.prepare("SELECT * FROM members WHERE goal_id=? AND name=? AND revoked_at IS NULL")
         .get(goalId, name) as unknown as MemberRow | undefined;
       if (taken) {
@@ -516,13 +544,17 @@ export class Weft {
         // Rebind the same immutable member ID to this context. Only this
         // Goal's binding moves: revoking the whole old context would cut off
         // every other Goal that same chat had joined.
-        this.db.prepare("UPDATE members SET context_id=? WHERE id=?").run(ctx.id, taken.id);
-        return { goal_id: goal.id, member_id: taken.id, member_name: taken.name };
+        this.db.prepare("UPDATE members SET context_id=?, session_id=COALESCE(?, session_id) WHERE id=?")
+          .run(ctx.id, sessionId ?? null, taken.id);
+        return {
+          goal_id: goal.id, member_id: taken.id, member_name: taken.name,
+          session_id: sessionId ?? taken.session_id,
+        };
       }
       const memberId = newId();
-      this.db.prepare("INSERT INTO members (id, goal_id, name, context_id, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, NULL)")
-        .run(memberId, goalId, name, ctx.id, nowISO());
-      return { goal_id: goal.id, member_id: memberId, member_name: name };
+      this.db.prepare("INSERT INTO members (id, goal_id, name, context_id, session_id, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)")
+        .run(memberId, goalId, name, ctx.id, sessionId ?? null, nowISO());
+      return { goal_id: goal.id, member_id: memberId, member_name: name, session_id: sessionId ?? null };
     });
   }
 
@@ -1550,6 +1582,15 @@ function readText(value: unknown, field: string, max: number): string {
   }
   const text = value.trim();
   if (text.length > max) throw new WeftError("INVALID_REQUEST", `${field} 超过长度上限 ${max}`);
+  return text;
+}
+
+function readSession(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw new WeftError("INVALID_REQUEST", "session_id 必须是字符串");
+  const text = value.trim();
+  if (!text) return undefined;
+  if (text.length > MAX_SESSION) throw new WeftError("INVALID_REQUEST", `session_id 超过长度上限 ${MAX_SESSION}`);
   return text;
 }
 

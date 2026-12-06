@@ -12,6 +12,13 @@ const write = { readOnlyHint: false, destructiveHint: false, idempotentHint: tru
 const goalArg = z.string().min(1).max(120).optional().describe("Goal ID; defaults to this context's current goal.");
 const memberName = z.string().min(1).max(64).describe("Member name inside the goal (letters, digits, _ or -).");
 const requestKey = z.string().min(1).max(100).describe("Idempotency key: reuse it when retrying the same request.");
+const sessionArg = z.string().min(1).max(200).optional()
+  .describe("Host session id to record on this membership; defaults to WEFT_SESSION_ID.");
+
+function envSessionId(): string | undefined {
+  const value = process.env.WEFT_SESSION_ID?.trim();
+  return value ? value : undefined;
+}
 
 const planStep = z.strictObject({
   id: z.string().min(1).max(64).describe("Step key, unique within the plan; later steps reference it in inputs/onReject/independentOf."),
@@ -101,24 +108,39 @@ export async function runMcp(options: McpOptions = {}): Promise<void> {
 
   server.registerTool("weft_goal_create", {
     description: "Create a goal and join it as `name`. Reuse `key` on retry; the same key and title return the original goal.",
-    inputSchema: z.strictObject({ title: z.string().min(1), name: memberName, key: requestKey }),
+    inputSchema: z.strictObject({
+      title: z.string().min(1), name: memberName, key: requestKey, session_id: sessionArg,
+    }),
     annotations: write,
   }, (args) => toolCall(async () => {
     const { file, data } = await ensure();
-    const result = await call("goal.create", { auth: authOf(data), payload: { title: args.title, name: args.name, key: args.key } }) as { goal_id: string };
+    const sessionId = args.session_id ?? envSessionId();
+    const result = await call("goal.create", {
+      auth: authOf(data),
+      payload: {
+        title: args.title, name: args.name, key: args.key,
+        ...(sessionId !== undefined && { session_id: sessionId }),
+      },
+    }) as { goal_id: string };
     writeContext(file, { ...data, current_goal_id: result.goal_id });
     return result;
   }));
 
   server.registerTool("weft_goal_join", {
     description: "Join an existing goal as `name` and make it current. Use recover only to take back a name whose context was lost; it revokes the old context.",
-    inputSchema: z.strictObject({ goal_id: z.string().min(1), name: memberName, recover: z.boolean().optional() }),
+    inputSchema: z.strictObject({
+      goal_id: z.string().min(1), name: memberName, recover: z.boolean().optional(), session_id: sessionArg,
+    }),
     annotations: write,
   }, (args) => toolCall(async () => {
     const { file, data } = await ensure();
+    const sessionId = args.session_id ?? envSessionId();
     const result = await call("goal.join", {
       auth: authOf(data),
-      payload: { goal_id: args.goal_id, name: args.name, recover: args.recover === true },
+      payload: {
+        goal_id: args.goal_id, name: args.name, recover: args.recover === true,
+        ...(sessionId !== undefined && { session_id: sessionId }),
+      },
     }) as { goal_id: string };
     writeContext(file, { ...data, current_goal_id: result.goal_id });
     return result;

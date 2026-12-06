@@ -48,6 +48,7 @@ node dist/src/cli.js artifact read RESULT_ID
 - `inbox --after CURSOR --wait` 长轮询新变化；游标在服务重启后仍有效。
 - 服务未运行时命令报错并提示 `weft serve`，不会悄悄写入另一份状态。
 - `WEFT_CONTEXT` 之外可用 `--context PATH` 逐命令指定；两者都缺失时有状态命令拒绝执行。
+- 加入或创建 Goal 时可登记宿主会话 ID：CLI 用 `--session <id>`，MCP 工具用 `session_id`，未显式传时读取 `WEFT_SESSION_ID`；同一上下文重新加入会更新该记录，旧库迁移保留原会话标识。
 
 ### 独立执行器（`weft run`，阶段③首个交付）
 

@@ -17,6 +17,8 @@ node dist/src/cli.js run --member claude-runner --command 'claude -p'
 
 `GOAL_ID` 取自列表里的目标。每个聊天或执行器使用自己的上下文。首次试用可以加 `--once`，在派工后启动一次并自动退出。日常保持服务和执行器运行，macOS 上可用用户级 launchd 托管这两个进程。执行代码任务时，用 `weft run --cwd DIR` 指定执行器实际工作的仓库目录，并在任务里写清基线和交付内容。
 
+能提供稳定会话标识的聊天，加入 Goal 时用 `--session <id>` 登记当前会话（或设 `WEFT_SESSION_ID`，CLI 与 MCP 会自动带上）；同一上下文重新加入会更新该记录，观察台「参与者」页签可以看到。独立执行器这类成员通常不需要。
+
 ## 2. 派工并等结果
 
 在 Codex 聊天中可以直接说：

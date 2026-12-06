@@ -953,8 +953,8 @@ function planWrites(
       register("member", member.oldKey, member.id, member.digest, goal.oldId, () => {
         v1.prepare("INSERT OR IGNORE INTO contexts (id, credential_hash, created_at, revoked_at) VALUES (?, ?, ?, NULL)")
           .run(member.contextId, sha256(`weft-import\u0000${member.oldKey}`), now);
-        v1.prepare("INSERT INTO members (id, goal_id, name, context_id, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, NULL)")
-          .run(member.id, goal.id, member.name, member.contextId, now);
+        v1.prepare("INSERT INTO members (id, goal_id, name, context_id, session_id, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)")
+          .run(member.id, goal.id, member.name, member.contextId, member.session, now);
       });
     }
 

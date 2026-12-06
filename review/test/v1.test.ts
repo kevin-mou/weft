@@ -136,6 +136,54 @@ test("v1: Goal 创建、发现、加入与身份恢复", async () => {
   );
 });
 
+test("v1: 加入与创建登记宿主会话 ID", async () => {
+  const home = tempHome();
+  const server = await start(home);
+  const socket = server.socketPath;
+  const a = await newContext(socket);
+  const b = await newContext(socket);
+  const c = await newContext(socket);
+
+  const created = await api(socket, a, "goal.create", {
+    title: "会话登记", name: "codex", key: "g1", session_id: "sess-codex-1",
+  });
+  expect(created.session_id).toBe("sess-codex-1");
+
+  const joined = await api(socket, b, "goal.join", {
+    goal_id: created.goal_id, name: "claude", session_id: "sess-claude-1",
+  });
+  expect(joined.session_id).toBe("sess-claude-1");
+
+  // Re-joining the same context refreshes the recorded session id.
+  const rejoined = await api(socket, b, "goal.join", {
+    goal_id: created.goal_id, name: "claude", session_id: "sess-claude-2",
+  });
+  expect(rejoined.member_id).toBe(joined.member_id);
+  expect(rejoined.session_id).toBe("sess-claude-2");
+
+  const members = await api(socket, a, "goal.members", { goal_id: created.goal_id });
+  const byName = new Map(members.members.map((entry: any) => [entry.name, entry]));
+  expect(byName.get("codex")).toMatchObject({ session_id: "sess-codex-1" });
+  expect(byName.get("claude")).toMatchObject({ session_id: "sess-claude-2" });
+
+  // Recovery moves the binding and records the new session id.
+  const recovered = await api(socket, c, "goal.join", {
+    goal_id: created.goal_id, name: "claude", recover: true, session_id: "sess-claude-3",
+  });
+  expect(recovered.session_id).toBe("sess-claude-3");
+  const after = await api(socket, a, "goal.members", { goal_id: created.goal_id });
+  expect(after.members.find((entry: any) => entry.name === "claude")).toMatchObject({ session_id: "sess-claude-3" });
+
+  await expectError(
+    api(socket, a, "goal.join", { goal_id: created.goal_id, name: "x", session_id: 42 }),
+    "INVALID_REQUEST",
+  );
+  await expectError(
+    api(socket, a, "goal.join", { goal_id: created.goal_id, name: "x", session_id: "s".repeat(201) }),
+    "INVALID_REQUEST",
+  );
+});
+
 test("v1: 离线派工、收件箱不领取、claim 重放与提交", async () => {
   const home = tempHome();
   const server = await start(home);
