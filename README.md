@@ -6,6 +6,8 @@ Weft 支持跨 App 的目标协作，也支持通过 MCP 提交已提交的 Git 
 
 ## Weft v1 快速开始（阶段①：单步闭环）
 
+首次从源码运行时，使用 Node.js 24，在工程目录执行 `npm ci` 和 `npm run build`。已有 Goal 可以直接复用。[从派工到自动交付的完整路径](docs/weft-使用指南.md)
+
 `weft serve` 独占业务写入口，短命 CLI 通过 `~/.weft/v1/weft.sock` 收发任务。每个聊天使用**独立的上下文文件**——同一台机器上两个聊天可以各自绑定不同的成员名，工作目录相同不会共享状态。
 
 ```sh
@@ -31,7 +33,7 @@ node dist/src/cli.js task claim STEP_ID --json
 node dist/src/cli.js task submit ATTEMPT_ID --file review.md --json
 
 # 聊天 A 找回结果
-node dist/src/cli.js task show TASK_ID --json
+node dist/src/cli.js task wait TASK_ID --timeout 30000 --json
 node dist/src/cli.js artifact read RESULT_ID
 ```
 
@@ -39,6 +41,7 @@ node dist/src/cli.js artifact read RESULT_ID
 
 - `--json` 在 stdout 输出单个 JSON 值；错误返回 `{"error":{"code","message"}}`；运行日志进 stderr。
 - 退出码：0 成功；2 参数或声明无效；3 身份、成员或状态冲突；4 服务不可用。
+- `task wait` 按任务 ID 等待，默认 30 秒。完成返回 0，阻塞、取消或待指定成员返回 3，超时返回 5。JSON 保留 `task show` 的内容并附上 `wait_status`，可用同一个任务 ID 继续等待。
 - `inbox` 只读；`task claim` 才领取，重放领取返回原 attempt；`task submit` 以 attempt 为幂等单位。
 - 多步计划：`weft task create --file plan.json --key <键>`（步骤含 `to`、`inputs`、`decision`、`onReject`、`independentOf`）；决定步骤用 `task submit --decision approve|changes_requested` 并附意见；退回后由发起者 `task retry <task_id> --round N` 重开，N 取通知或 `task show` 里的被退回轮次（首次退回为 0）。
 - 旧库导入的步骤可暂无接收者（`待指定成员`），由 Goal 创建者用 `weft task bind <step_id> --to <名称>` 补全后才会开放领取；新任务不经过这一步。
@@ -92,6 +95,8 @@ node dist/src/cli.js migrate legacy --db "$HOME/.weft/goals/goals.sqlite" --sour
 ### MCP 接入（`weft mcp`）
 
 `weft mcp` 启动一个 stdio MCP 服务，把 v1 应用命令暴露给支持 MCP 的宿主（ChatGPT 桌面版、Claude、Codex 等）。它和 CLI 一样通过服务 socket 调用同一组命令，不是第二写入口；身份仍来自该聊天独立的上下文文件。
+
+Claude Code 如需在已打开的聊天里自动接单，可以为该聊天单独启用 `weft mcp --channel`。[Claude Code 原会话配置](docs/weft-使用指南.md#5-让已打开的-claude-code-会话接单)
 
 ```sh
 # 每个聊天一个上下文；MCP 服务启动时读取它

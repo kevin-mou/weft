@@ -755,7 +755,7 @@ export class Weft {
   // Snapshot and cursor are read in one synchronous pass; no write can
   // interleave, so the pair is consistent without an explicit read lock.
   private inboxSnapshot(member: MemberRow) {
-    const ready = this.db.prepare(`SELECT s.id AS step_id, s.task_id, s.instruction, s.created_at AS ready_at, sm.name AS from_name
+    const ready = this.db.prepare(`SELECT s.id AS step_id, s.task_id, s.instruction, COALESCE(s.ready_at, s.created_at) AS ready_at, sm.name AS from_name
       FROM steps s JOIN tasks t ON t.id = s.task_id JOIN members sm ON sm.id = t.sender_member_id
       WHERE s.assignee_member_id=? AND s.status='ready' AND t.goal_id=?
       ORDER BY s.created_at ASC, s.seq ASC`).all(member.id, member.goal_id) as unknown as Array<{

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { call } from "./client.js";
 import { ensureContext, readContext, requireContextPath, resolveContextPath, writeContext, type ContextFile } from "./context.js";
 import { WeftError } from "./errors.js";
@@ -16,7 +17,7 @@ const GLOBAL_BOOL_FLAGS = ["json"];
 const USAGE = `用法：
   weft serve
   weft run --command "<无头命令>" [--member <名称>] [--goal GOAL_ID] [--timeout MS] [--cwd DIR] [--poll MS] [--once] [--json]
-  weft mcp [--context PATH]
+  weft mcp [--context PATH] [--channel]
   weft migrate legacy --db <旧库路径> [--source-id <标识>] [--dry-run] [--json]
   weft status [--goal GOAL_ID] [--json]
   weft goal list [--json]
@@ -31,6 +32,7 @@ const USAGE = `用法：
   weft task submit <attempt_id> (--file <路径|-> | --text <内容>) [--decision approve|changes_requested] [--json]
   weft task submit <attempt_id> --git-repo <仓库> --git-sha <40位SHA> [--decision approve|changes_requested] [--json]
   weft task show <task_id> [--json]
+  weft task wait <task_id> [--timeout MS] [--json]
   weft task block <attempt_id> --reason <原因> [--json]
   weft task resume <step_id> [--json]
   weft task bind <step_id> --to <名称> [--json]
@@ -244,10 +246,11 @@ async function serveCommand(args: string[]): Promise<number> {
 }
 
 async function mcpCommand(args: string[]): Promise<number> {
-  const parsed = parse(args);
-  requireNoPositional(parsed, "weft mcp [--context PATH]");
+  const parsed = parse(args, { flags: ["channel"] });
+  requireNoPositional(parsed, "weft mcp [--context PATH] [--channel]");
   const context = parsed.values.get("context");
-  await runMcp({ ...(context !== undefined && { contextPath: context }) });
+  const channel = parsed.flags.has("channel");
+  await runMcp({ ...(context !== undefined && { contextPath: context }), channel });
   return 0;
 }
 
@@ -564,7 +567,8 @@ async function taskCommand(args: string[]): Promise<number> {
     case "submit":
       return await taskSubmit(rest);
     case "show":
-      return await taskShow(rest);
+    case "wait":
+      return await taskShow(rest, sub === "wait");
     case "block":
       return await taskBlock(rest);
     case "resume":
@@ -577,7 +581,7 @@ async function taskCommand(args: string[]): Promise<number> {
     case undefined:
       return helpCommand(["task"]);
     default:
-      throw new WeftError("INVALID_REQUEST", `用法：weft task <send|create|retry|claim|submit|show|block|resume|bind|cancel> ...\n\n${USAGE}`);
+      throw new WeftError("INVALID_REQUEST", `用法：weft task <send|create|retry|claim|submit|show|wait|block|resume|bind|cancel> ...\n\n${USAGE}`);
   }
 }
 
@@ -739,16 +743,28 @@ type TaskShowResult = {
   hint: string;
 };
 
-async function taskShow(args: string[]): Promise<number> {
-  const usage = "weft task show <task_id> [--json]";
-  const parsed = parse(args);
+async function taskShow(args: string[], wait: boolean): Promise<number> {
+  const usage = wait ? "weft task wait <task_id> [--timeout MS] [--json]" : "weft task show <task_id> [--json]";
+  const parsed = parse(args, wait ? { values: ["timeout"] } : undefined);
   const [taskId] = requirePositional(parsed, 1, usage);
   const file = requireContextPath(parsed.values.get("context"));
   const { auth, data } = await authFrom(file);
-  const result = (await call("task.show", { auth, payload: { goal_id: goalOf(parsed, data), task_id: taskId } })) as TaskShowResult;
+  const payload = { goal_id: goalOf(parsed, data), task_id: taskId };
+  const read = async () => (await call("task.show", { auth, payload })) as TaskShowResult;
+  const timeout = wait ? integerValue(parsed, "timeout") ?? 30_000 : 0;
+  const deadline = performance.now() + timeout;
+  let result = await read();
+  let waitStatus = wait ? taskWaitStatus(result) : undefined;
+  while (waitStatus === "waiting" && performance.now() < deadline) {
+    await sleep(Math.min(1_000, Math.max(0, deadline - performance.now())));
+    result = await read();
+    waitStatus = taskWaitStatus(result);
+  }
+  if (waitStatus === "waiting") waitStatus = "timeout";
+  const exitCode = waitStatus === undefined || waitStatus === "completed" ? 0 : waitStatus === "timeout" ? 5 : 3;
   if (parsed.flags.has("json")) {
-    emitJson(result);
-    return 0;
+    emitJson(waitStatus === undefined ? result : { ...result, wait_status: waitStatus });
+    return exitCode;
   }
   const title = result.task.title ? `「${result.task.title}」` : "";
   process.stdout.write(`任务 ${result.task.task_id}${title} · ${result.task.status} · 第 ${result.task.round} 轮 · 发起者 ${result.task.sender.name}\n`);
@@ -767,7 +783,15 @@ async function taskShow(args: string[]): Promise<number> {
     process.stdout.write(`产物 ${artifact.artifact_id}（${artifact.kind}，${artifact.digest.slice(0, 12)}，作者 ${artifact.author.name}）\n`);
   }
   process.stdout.write(`提示：${result.hint}\n`);
-  return 0;
+  if (waitStatus === "timeout") process.stdout.write("等待已超时。可用同一个任务 ID 继续等待。\n");
+  return exitCode;
+}
+
+function taskWaitStatus(result: TaskShowResult): string {
+  if (result.task.status !== "active") return result.task.status;
+  return result.steps.some((step) => step.round === result.task.round && step.status === "unassigned")
+    ? "unassigned"
+    : "waiting";
 }
 
 async function taskBlock(args: string[]): Promise<number> {

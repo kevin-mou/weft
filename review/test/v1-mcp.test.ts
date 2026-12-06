@@ -28,7 +28,7 @@ async function start(home: string): Promise<ServerHandle> {
   return handle;
 }
 
-async function connect(home: string, contextPath: string | undefined): Promise<Client> {
+async function connect(home: string, contextPath: string | undefined, onChannel?: (params: unknown) => void): Promise<Client> {
   const baseEnv = Object.fromEntries(
     Object.entries(process.env).filter(([, value]) => value !== undefined),
   ) as Record<string, string>;
@@ -40,11 +40,17 @@ async function connect(home: string, contextPath: string | undefined): Promise<C
     args: [
       path.resolve("dist/src/cli.js"), "mcp",
       ...(contextPath !== undefined ? ["--context", contextPath] : []),
+      ...(onChannel ? ["--channel"] : []),
     ],
     env,
     stderr: "pipe",
   });
   const client = new Client({ name: "weft-mcp-test", version: "0.0.0" });
+  if (onChannel) {
+    client.fallbackNotificationHandler = async (notification) => {
+      if (notification.method === "notifications/claude/channel") onChannel(notification.params);
+    };
+  }
   await client.connect(transport);
   clients.push(client);
   return client;
@@ -116,6 +122,45 @@ test("v1 mcp: 两个成员通过 MCP 完成加入、派工、领取与提交", a
   expect(show.task.status).toBe("completed");
   expect(show.steps[0].attempts[0].status).toBe("submitted");
 }, 30_000);
+
+test("v1 channel: 只通知绑定成员，关闭后补收，恢复步骤可再次通知", async () => {
+  const home = tempHome();
+  await start(home);
+  const alice = await connect(home, path.join(home, "ctx-sender"));
+  const bobPath = path.join(home, "ctx-channel");
+  const bob = await connect(home, bobPath);
+  const goal = await tool(alice, "weft_goal_create", { title: "Channel", name: "alice", key: "goal-1" });
+  await tool(bob, "weft_goal_join", { goal_id: goal.goal_id, name: "bob" });
+  expect(bob.getServerCapabilities()?.experimental?.["claude/channel"]).toBeUndefined();
+  await bob.close();
+
+  await tool(alice, "weft_task_send", { to: "alice", instruction: "发给自己", key: "unrelated" });
+  const sent = await tool(alice, "weft_task_send", { to: "bob", instruction: "任务正文从领取接口读取", key: "offline" });
+  const notifications: unknown[] = [];
+  const channel = await connect(home, bobPath, (params) => notifications.push(params));
+  expect(channel.getServerCapabilities()?.experimental?.["claude/channel"]).toEqual({});
+  const meta = { goal_id: goal.goal_id, step_id: sent.step_id };
+  await expect.poll(() => notifications, { timeout: 4_000 }).toEqual([
+    { content: expect.any(String), meta },
+  ]);
+  expect(JSON.stringify(notifications)).not.toContain("任务正文");
+  expect((await tool(channel, "weft_inbox")).claimed).toHaveLength(0);
+  const claim = await tool(channel, "weft_task_claim", { ...meta });
+  await tool(channel, "weft_task_block", { goal_id: goal.goal_id, attempt_id: claim.attempt_id, reason: "等待输入" });
+  await tool(channel, "weft_task_resume", meta);
+  await expect.poll(() => notifications, { timeout: 4_000 }).toHaveLength(2);
+  expect(notifications[1]).toMatchObject({ meta });
+  const resumed = await tool(channel, "weft_task_claim", meta);
+  expect(resumed.attempt_id).not.toBe(claim.attempt_id);
+  const result = await tool(channel, "weft_task_submit", {
+    goal_id: goal.goal_id, attempt_id: resumed.attempt_id, markdown: "完成",
+  });
+  expect(result.status).toBe("completed");
+  await channel.close();
+  await connect(home, bobPath, (params) => notifications.push(params));
+  await new Promise((resolve) => setTimeout(resolve, 1_100));
+  expect(notifications).toHaveLength(2);
+}, 15_000);
 
 test("v1 mcp: 多步决定流程与独立审核约束", async () => {
   const home = tempHome();

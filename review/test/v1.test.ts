@@ -1,8 +1,9 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, test } from "vitest";
 import { openWeftDatabase } from "../../src/v1/app.js";
@@ -454,6 +455,16 @@ test("v1 CLI: 两个独立上下文的真实进程闭环", async () => {
     expect(joined.member_name).toBe("claude");
 
     const sent = run(["task", "send", "--to", "claude", "--text", "写登录方案", "--key", "t1", "--json"], contextA);
+    const checkWait = (taskId: string, timeout: number) => spawnSync(
+      process.execPath, [cli, "task", "wait", taskId, "--timeout", String(timeout), "--json"],
+      { env: { ...env, WEFT_CONTEXT: contextA }, encoding: "utf8" },
+    );
+    const timedOut = checkWait(sent.task_id, 10);
+    expect(timedOut.status).toBe(5);
+    expect(JSON.parse(timedOut.stdout)).toMatchObject({ wait_status: "timeout", task: { status: "active" } });
+    const waiting = promisify(execFile)(process.execPath, [cli, "task", "wait", sent.task_id, "--timeout", "5000", "--json"], {
+      env: { ...env, WEFT_CONTEXT: contextA }, encoding: "utf8",
+    });
     const inbox = run(["inbox", "--json"], contextB);
     expect(inbox.ready[0].step_id).toBe(sent.step_id);
 
@@ -463,6 +474,9 @@ test("v1 CLI: 两个独立上下文的真实进程闭环", async () => {
       { env: { ...env, WEFT_CONTEXT: contextB }, input: "# 登录方案\n实现与测试通过\n", encoding: "utf8" },
     ).trim());
     expect(review.status).toBe("completed");
+    expect(JSON.parse((await waiting).stdout)).toMatchObject({
+      wait_status: "completed", artifacts: [{ artifact_id: review.artifact_id }],
+    });
 
     const senderInbox = run(["inbox", "--json"], contextA);
     expect(senderInbox.results[0]).toMatchObject({ task_id: sent.task_id, artifact_id: review.artifact_id });
@@ -472,6 +486,13 @@ test("v1 CLI: 两个独立上下文的真实进程闭环", async () => {
       { env: { ...env, WEFT_CONTEXT: contextA }, encoding: "utf8" },
     );
     expect(text).toContain("实现与测试通过");
+
+    const next = run(["task", "send", "--to", "claude", "--text", "复核", "--key", "t2", "--json"], contextA);
+    const nextClaim = run(["task", "claim", next.step_id, "--json"], contextB);
+    run(["task", "block", nextClaim.attempt_id, "--reason", "等待权限", "--json"], contextB);
+    const blocked = checkWait(next.task_id, 5000);
+    expect(blocked.status).toBe(3);
+    expect(JSON.parse(blocked.stdout)).toMatchObject({ wait_status: "blocked", steps: [{ reason: "等待权限" }] });
 
     // Context files are private to the user.
     expect(statSync(contextA).mode & 0o777).toBe(0o600);

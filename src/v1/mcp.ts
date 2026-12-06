@@ -31,6 +31,7 @@ const planSchema = z.strictObject({
 export type McpOptions = {
   /** Explicit context file from `weft mcp --context PATH`; falls back to WEFT_CONTEXT. */
   contextPath?: string;
+  channel?: boolean;
 };
 
 /**
@@ -39,7 +40,7 @@ export type McpOptions = {
  * Codex, or a tunnel in front of this server) never become a second writer.
  */
 export async function runMcp(options: McpOptions = {}): Promise<void> {
-  const configured = options.contextPath;
+  const configured = options.channel ? requireContextPath(options.contextPath) : options.contextPath;
 
   function contextFile(): string {
     return requireContextPath(configured);
@@ -72,9 +73,12 @@ export async function runMcp(options: McpOptions = {}): Promise<void> {
   }
 
   const server = new McpServer({ name: "weft", version: "1.0.0" }, {
+    ...(options.channel && { capabilities: { experimental: { "claude/channel": {} } } }),
     instructions:
-      "Weft is a persistent goal-collaboration service. Create or join a goal, watch weft_inbox for ready steps and results, claim a step before working, and submit Markdown with weft_task_submit. Read inputs with weft_artifact_read. Reuse the same key when retrying a send or create. Decision steps require decision approve or changes_requested plus the review opinion as markdown. Errors return {error:{code,message}}; on NO_CONTEXT the host must be configured with this chat's WEFT_CONTEXT.",
+      "Weft is a persistent goal-collaboration service. Create or join a goal, watch weft_inbox for ready steps and results, claim a step before working, and submit Markdown with weft_task_submit. Read inputs with weft_artifact_read. Reuse the same key when retrying a send or create. Decision steps require decision approve or changes_requested plus the review opinion as markdown. Errors return {error:{code,message}}; on NO_CONTEXT the host must be configured with this chat's WEFT_CONTEXT."
+      + (options.channel ? " On a Weft channel notification, use weft_task_claim with its goal_id and step_id. Use the returned instruction and input_ids, then submit or report a blocker with the same goal_id. If the step is no longer ready or accessible, stop." : ""),
   });
+  if (options.channel) watchChannel(server, contextFile());
 
   server.registerTool("weft_status", {
     description: "Show this context's member, current goal and todo counts.",
@@ -315,6 +319,60 @@ export async function runMcp(options: McpOptions = {}): Promise<void> {
 
   await server.connect(new StdioServerTransport());
   process.stdin.once("end", () => { void server.close(); });
+}
+
+function watchChannel(server: McpServer, file: string): void {
+  const controller = new AbortController();
+  const notified = new Map<string, string>();
+  let timer: NodeJS.Timeout | undefined;
+  let lastError: string | undefined;
+
+  async function poll() {
+    try {
+      const context = readContext(file);
+      const goalId = context?.current_goal_id;
+      if (!context || !goalId) {
+        notified.clear();
+        return;
+      }
+      const inbox = await call("inbox", {
+        auth: authOf(context), payload: { goal_id: goalId }, signal: controller.signal,
+      }) as { ready: Array<{ step_id: string; ready_at: string }>; claimed: unknown[] };
+      const current = readContext(file);
+      if (controller.signal.aborted || current?.context_id !== context.context_id || current.current_goal_id !== goalId) return;
+
+      const ready = new Set(inbox.ready.map((step) => step.step_id));
+      for (const stepId of notified.keys()) {
+        if (!ready.has(stepId)) notified.delete(stepId);
+      }
+      lastError = undefined;
+      if (inbox.claimed.length) return;
+      const next = inbox.ready.find((step) => notified.get(step.step_id) !== step.ready_at);
+      if (!next) return;
+      await server.server.notification({
+        method: "notifications/claude/channel",
+        params: {
+          content: "A Weft step is ready. Claim it with weft_task_claim using the goal_id and step_id below.",
+          meta: { goal_id: goalId, step_id: next.step_id },
+        },
+      });
+      notified.set(next.step_id, next.ready_at);
+    } catch (error) {
+      const message = (error as Error).message;
+      if (!controller.signal.aborted && lastError !== message) {
+        process.stderr.write(`weft channel: ${message}\n`);
+        lastError = message;
+      }
+    } finally {
+      if (!controller.signal.aborted) timer = setTimeout(() => void poll(), 1_000);
+    }
+  }
+
+  server.server.oninitialized = () => { void poll(); };
+  server.server.onclose = () => {
+    controller.abort();
+    clearTimeout(timer);
+  };
 }
 
 function authOf(data: ContextFile): Auth {
