@@ -40,7 +40,7 @@ node dist/src/cli.js artifact read RESULT_ID
 - `--json` 在 stdout 输出单个 JSON 值；错误返回 `{"error":{"code","message"}}`；运行日志进 stderr。
 - 退出码：0 成功；2 参数或声明无效；3 身份、成员或状态冲突；4 服务不可用。
 - `inbox` 只读；`task claim` 才领取，重放领取返回原 attempt；`task submit` 以 attempt 为幂等单位。
-- 多步计划：`weft task create --file plan.json --key <键>`（步骤含 `to`、`inputs`、`decision`、`onReject`、`independentOf`）；决定步骤用 `task submit --decision approve|changes_requested` 并附意见；退回后由发起者 `task retry <task_id> --round N` 重开。
+- 多步计划：`weft task create --file plan.json --key <键>`（步骤含 `to`、`inputs`、`decision`、`onReject`、`independentOf`）；决定步骤用 `task submit --decision approve|changes_requested` 并附意见；退回后由发起者 `task retry <task_id> --round N` 重开，N 取通知或 `task show` 里的被退回轮次（首次退回为 0）。
 - 旧库导入的步骤可暂无接收者（`待指定成员`），由 Goal 创建者用 `weft task bind <step_id> --to <名称>` 补全后才会开放领取；新任务不经过这一步。
 - `inbox --after CURSOR --wait` 长轮询新变化；游标在服务重启后仍有效。
 - 服务未运行时命令报错并提示 `weft serve`，不会悄悄写入另一份状态。
@@ -66,7 +66,7 @@ node dist/src/cli.js run --once --command "claude -p"
 
 - 子进程的 stdin 是完整提示词（任务指令 + 固定版本的输入产物）；stdout 的 Markdown 正文作为交付物；stderr 是命令自己的日志，不影响提交。
 - 普通步骤直接提交正文；决定步骤须在最后单独一行输出 `DECISION: approve` 或 `DECISION: changes_requested`，此前的正文是审核意见。
-- 退出码非 0、超时（`--timeout`，默认 30 分钟）、输出为空或缺少决定行时，执行器用 `task block` 报告原因；解决后 `task resume` 重新领取。
+- 退出码非 0、超时（`--timeout`，默认 30 分钟）、输出为空或缺少决定行时，执行器用 `task block` 报告原因；解决后 `task resume` 重新领取。服务端拒收交付内容（例如 Markdown 超过长度上限）时同样报告可恢复阻塞，stdout 保留在执行记录的运行目录中。
 - 执行器只把任务内容作为 stdin 数据传入，不会把它拼进 shell；`--command` 本身由用户提供并承担其权限。
 
 可靠性：同一成员的多个适配器共用 `~/.weft/executors/<member_id>/` 下的持久记录。领取后先以 `attempt_id` 为唯一键原子写入启动意图，只有写入成功的一方启动子进程；重复通知、并发监听和重启都复用这条记录。子进程的 stdout/stderr 与退出码写入磁盘，适配器重启后先查服务端收据：仍在运行则继续跟踪，已有退出码则直接结算而不二次启动；无法确认进程是否已启动或产生过副作用时，保留原 attempt、标记待人工核对并停止自动拉起——核对工作区后手动 `task submit`/`task block` 或由发起者 `task cancel`。

@@ -6,6 +6,7 @@ import { transaction } from "../core/database.js";
 import { openWeftDatabase } from "./app.js";
 import { clientHome } from "./client.js";
 import { WeftError } from "./errors.js";
+import { acquireLock, releaseLock } from "./server.js";
 
 const NAME_PATTERN = /^[\p{L}\p{N}_-]{1,64}$/u;
 const MAX_SOURCE_ID = 100;
@@ -210,66 +211,86 @@ export async function migrateLegacy(options: MigrateOptions): Promise<MigrationR
     throw new WeftError("INVALID_REQUEST", `旧库路径不是文件：${sourcePath}`);
   }
   const sourceId = resolveSourceId(options.sourceId, sourcePath);
-  assertServiceStopped(home);
-
-  let snapshotPath: string;
-  try {
-    snapshotPath = await snapshotSource(home, sourcePath);
-  } catch (error) {
-    throw new WeftError(
-      "INVALID_REQUEST",
-      `无法备份旧库（可能不是 SQLite 数据库）：${sourcePath}（${(error as Error).message}）`,
-    );
+  // A real import holds the same single-instance lock as `serve` from before
+  // the snapshot until the write transaction commits: a service that tries to
+  // start mid-import cannot begin writing behind the importer's back. Dry runs
+  // only read, so they keep the cheaper liveness check.
+  const lockPath = path.join(home, "v1", "serve.pid");
+  let holdsLock = false;
+  if (options.dryRun) {
+    assertServiceStopped(home);
+  } else {
+    mkdirSync(path.join(home, "v1"), { recursive: true, mode: 0o700 });
+    holdsLock = acquireLock(lockPath);
+    if (!holdsLock) {
+      throw new WeftError(
+        "INVALID_REQUEST",
+        "Weft 服务（或另一个迁移进程）正在使用该数据目录：先停止 weft serve（及使用该服务的执行器），再导入旧库",
+      );
+    }
   }
   try {
-    const snapshot = new DatabaseSync(snapshotPath, { readOnly: true });
-    let rows: Array<{ id: string; record: string }>;
+    let snapshotPath: string;
     try {
-      rows = snapshot.prepare("SELECT id, record FROM goals ORDER BY rowid ASC").all() as unknown as Array<{
-        id: string; record: string;
-      }>;
+      snapshotPath = await snapshotSource(home, sourcePath);
     } catch (error) {
-      throw new WeftError("INVALID_REQUEST", `不是可识别的 v0.2 goals 数据库：${sourcePath}（${(error as Error).message}）`);
-    } finally {
-      snapshot.close();
+      throw new WeftError(
+        "INVALID_REQUEST",
+        `无法备份旧库（可能不是 SQLite 数据库）：${sourcePath}（${(error as Error).message}）`,
+      );
     }
-
-    const conflicts: Conflict[] = [];
-    const plans: PlanGoal[] = [];
-    for (const row of rows) {
-      plans.push(planGoal(sourceId, row, conflicts));
-    }
-
-    const v1 = options.dryRun ? openExistingV1(home) : openWeftDatabase(home);
     try {
-      const mappings = readMappings(v1);
-      const report = buildReport(sourcePath, sourceId, Boolean(options.dryRun), plans);
-      const planned = planWrites(plans, v1, conflicts, true, mappings);
-      report.conflicts = conflicts;
-      report.totals.conflicts = conflicts.length;
-      finishCounts(report, planned);
-      if (options.dryRun) {
-        return report;
+      const snapshot = new DatabaseSync(snapshotPath, { readOnly: true });
+      let rows: Array<{ id: string; record: string }>;
+      try {
+        rows = snapshot.prepare("SELECT id, record FROM goals ORDER BY rowid ASC").all() as unknown as Array<{
+          id: string; record: string;
+        }>;
+      } catch (error) {
+        throw new WeftError("INVALID_REQUEST", `不是可识别的 v0.2 goals 数据库：${sourcePath}（${(error as Error).message}）`);
+      } finally {
+        snapshot.close();
       }
-      if (conflicts.length) {
-        throw new WeftError("KEY_CONFLICT", conflictMessage(conflicts));
+
+      const conflicts: Conflict[] = [];
+      const plans: PlanGoal[] = [];
+      for (const row of rows) {
+        plans.push(planGoal(sourceId, row, conflicts));
       }
-      transaction(v1, () => {
-        const importedAt = nowISO();
-        for (const entry of planned.pending) {
-          entry.insert();
-          v1.prepare(`INSERT INTO migrations
-            (source_id, entity_type, old_id, new_id, digest, imported_at) VALUES (?, ?, ?, ?, ?, ?)`)
-            .run(sourceId, entry.entityType, entry.oldId, entry.newId, entry.digest, importedAt);
+
+      const v1 = options.dryRun ? openExistingV1(home) : openWeftDatabase(home);
+      try {
+        const mappings = readMappings(v1);
+        const report = buildReport(sourcePath, sourceId, Boolean(options.dryRun), plans);
+        const planned = planWrites(plans, v1, conflicts, true, mappings);
+        report.conflicts = conflicts;
+        report.totals.conflicts = conflicts.length;
+        finishCounts(report, planned);
+        if (options.dryRun) {
+          return report;
         }
-      });
-      report.totals.imported_entities = planned.pending.length;
-      return report;
+        if (conflicts.length) {
+          throw new WeftError("KEY_CONFLICT", conflictMessage(conflicts));
+        }
+        transaction(v1, () => {
+          const importedAt = nowISO();
+          for (const entry of planned.pending) {
+            entry.insert();
+            v1.prepare(`INSERT INTO migrations
+              (source_id, entity_type, old_id, new_id, digest, imported_at) VALUES (?, ?, ?, ?, ?, ?)`)
+              .run(sourceId, entry.entityType, entry.oldId, entry.newId, entry.digest, importedAt);
+          }
+        });
+        report.totals.imported_entities = planned.pending.length;
+        return report;
+      } finally {
+        v1.close();
+      }
     } finally {
-      v1.close();
+      cleanupSnapshot(snapshotPath);
     }
   } finally {
-    cleanupSnapshot(snapshotPath);
+    if (holdsLock) releaseLock(lockPath);
   }
 }
 

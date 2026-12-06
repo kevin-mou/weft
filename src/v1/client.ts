@@ -1,6 +1,7 @@
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { WeftError, isErrorCode } from "./errors.js";
 import type { Auth, WireRequest, WireResponse } from "./protocol.js";
 
@@ -54,8 +55,11 @@ export async function call(
     socket.on("connect", () => {
       socket.write(JSON.stringify(request) + "\n");
     });
+    const decoder = new StringDecoder("utf8");
     socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
+      // Responses can arrive split inside a multi-byte character; decode the
+      // stream instead of treating each TCP read as complete UTF-8.
+      buffer += decoder.write(chunk);
       if (settled) return;
       const index = buffer.indexOf("\n");
       if (index < 0) return;

@@ -382,6 +382,36 @@ test("v1 阶段②: 第三方发起、冻结设计与跨轮审阅", async () => 
   expect(approved.status).toBe("completed");
 });
 
+test("v1 阶段②: 返工步骤阻塞恢复后保留被拒版本与审核意见", async () => {
+  const home = tempHome();
+  const server = await start(home);
+  const socket = server.socketPath;
+  const { goalId, contexts } = await setupGoal(socket, ["codex", "claude"]);
+  const { codex, claude } = contexts;
+
+  const created = await api(socket, codex, "task.create", { goal_id: goalId, plan: PLAN2, key: "p-rework" });
+  const implement1 = await submitStep(socket, claude, goalId, created.ready_step_id, "# 实现 v1");
+  let task = await show(socket, codex, goalId, created.task_id);
+  const review1 = await submitStep(socket, codex, goalId, stepOf(task, "review", 0).step_id, "# 退回：补测试", "changes_requested");
+  await api(socket, codex, "task.retry", { goal_id: goalId, task_id: created.task_id, round: 0 });
+
+  task = await show(socket, codex, goalId, created.task_id);
+  const rework = stepOf(task, "implement", 1);
+  const expected = [implement1.artifact_id, review1.artifact_id].sort();
+  expect([...rework.input_ids].sort()).toEqual(expected);
+
+  const claim = await api(socket, claude, "task.claim", { goal_id: goalId, step_id: rework.step_id });
+  expect([...claim.input_ids].sort()).toEqual(expected);
+  await api(socket, claude, "task.block", { goal_id: goalId, attempt_id: claim.attempt_id, reason: "等待测试环境" });
+  await api(socket, claude, "task.resume", { goal_id: goalId, step_id: rework.step_id });
+
+  // Resuming must not shrink the fixed rework inputs back to the plan's own list.
+  const again = await api(socket, claude, "task.claim", { goal_id: goalId, step_id: rework.step_id });
+  expect([...again.input_ids].sort()).toEqual(expected);
+  task = await show(socket, codex, goalId, created.task_id);
+  expect([...stepOf(task, "implement", 1).input_ids].sort()).toEqual(expected);
+});
+
 test("v1 阶段②: 三轮退回后重放通知不产生第 4 轮", async () => {
   const home = tempHome();
   const first = await start(home);

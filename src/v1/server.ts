@@ -2,6 +2,7 @@ import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, unlinkSync, wr
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { Weft } from "./app.js";
 import { WeftError } from "./errors.js";
 import type { WireRequest, WireResponse } from "./protocol.js";
@@ -41,7 +42,7 @@ function processAlive(pid: number): boolean {
  * server crashed; only the process that wins the lock retry may remove the
  * stale socket it finds.
  */
-function acquireLock(lockPath: string): boolean {
+export function acquireLock(lockPath: string): boolean {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const fd = openSync(lockPath, "wx", 0o600);
@@ -70,7 +71,7 @@ function acquireLock(lockPath: string): boolean {
   throw new WeftError("SERVICE_UNAVAILABLE", "无法取得服务单实例锁，请稍后重试");
 }
 
-function releaseLock(lockPath: string) {
+export function releaseLock(lockPath: string) {
   try {
     if (readFileSync(lockPath, "utf8").trim() === String(process.pid)) unlinkSync(lockPath);
   } catch {
@@ -100,8 +101,11 @@ export async function startServer(options: { home?: string } = {}): Promise<Serv
     socket.on("close", () => connections.delete(socket));
     socket.on("error", () => {});
     let buffer = "";
+    const decoder = new StringDecoder("utf8");
     socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
+      // A TCP read can split a multi-byte character; decode across chunks so
+      // a valid JSON line is never assembled from replacement characters.
+      buffer += decoder.write(chunk);
       const index = buffer.indexOf("\n");
       if (index < 0) return;
       const line = buffer.slice(0, index);

@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 import { call } from "./client.js";
 import { WeftError } from "./errors.js";
@@ -64,15 +64,53 @@ export function writeContext(file: string, data: ContextFile): void {
 }
 
 /**
+ * Publishes a first context without overwriting one that another process
+ * created concurrently. The temp file is fully written before the hard link,
+ * so a reader can never observe a partial file; link() fails with EEXIST when
+ * a winner already exists.
+ */
+function publishContext(file: string, data: ContextFile): boolean {
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = `${file}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
+  const fd = openSync(temporary, "w", 0o600);
+  try {
+    writeSync(fd, JSON.stringify(data, null, 2) + "\n");
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    chmodSync(temporary, 0o600);
+    linkSync(temporary, file);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  } finally {
+    try {
+      unlinkSync(temporary);
+    } catch {
+      // The winner may already have cleaned up its temp file.
+    }
+  }
+}
+
+/**
  * First use of a per-chat context: the service issues the credential, the CLI
  * persists it atomically with 0600 permissions. The file is the only place a
- * credential lives; every short-lived CLI process reuses it.
+ * credential lives; every short-lived CLI process reuses it. Concurrent first
+ * calls agree on one identity: only the process that publishes the file wins,
+ * and every caller returns the published context.
  */
 export async function ensureContext(file: string, socket?: string): Promise<{ path: string; data: ContextFile }> {
   const existing = readContext(file);
   if (existing) return { path: file, data: existing };
   const created = (await call("context.create", { socket })) as { context_id: string; credential: string };
   const data: ContextFile = { version: 1, context_id: created.context_id, credential: created.credential };
-  writeContext(file, data);
-  return { path: file, data };
+  if (publishContext(file, data)) return { path: file, data };
+  // Another process published first; its credential is the one in effect.
+  const winner = readContext(file);
+  if (!winner) {
+    throw new WeftError("NO_CONTEXT", `上下文文件发布失败：${file}（可删除后重试）`);
+  }
+  return { path: file, data: winner };
 }

@@ -172,6 +172,8 @@ test("v1 迁移: 导入旧库后对账、恢复成员并继续真实工作", asy
 
   const report = await migrateLegacy({ home, sourcePath: f.dbPath });
   expect(report.source.dry_run).toBe(false);
+  // The importer shares the serve lock and must release it before returning.
+  expect(existsSync(path.join(home, "v1", "serve.pid"))).toBe(false);
   expect(report.totals).toMatchObject({
     goals: 4, members: 6, tasks: 9, steps: 11, artifacts: 7, attempts: 9, unread_results: 3,
   });

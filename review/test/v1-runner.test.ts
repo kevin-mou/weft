@@ -364,6 +364,40 @@ test("v1 执行器: 子进程失败与超时报告阻塞，resume 后可重新�
   expect(timedOut.steps[0].reason).toContain("超时");
 });
 
+test("v1 执行器: 提交内容被服务拒绝时报告可恢复阻塞并保留输出", async () => {
+  const f = await fixture();
+  const sent = await api(f.socket, f.codex, "task.send", {
+    goal_id: f.goalId, to: "claude", instruction: "输出超限", key: "t1",
+  });
+
+  const { report } = await runOnce(f, f.claudeFile, "node -e 'process.stdout.write(\"x\".repeat(1000001))'");
+  expect(report.processed).toHaveLength(1);
+  expect(report.processed[0]).toMatchObject({ status: "blocked" });
+  expect(report.processed[0].reason).toContain("提交被拒");
+
+  const blocked = await api(f.socket, f.codex, "task.show", { goal_id: f.goalId, task_id: sent.task_id });
+  expect(blocked.task.status).toBe("blocked");
+  expect(blocked.steps[0].status).toBe("blocked");
+  expect(blocked.steps[0].reason).toContain("Markdown");
+  expect(blocked.steps[0].attempts[0].status).toBe("blocked");
+
+  // The captured stdout is preserved for the operator.
+  const state = new ExecutorState(f.home, f.claudeId);
+  try {
+    const record = state.get(report.processed[0].attempt_id);
+    expect(record).toBeTruthy();
+    expect(readFileSync(String(record?.stdout_path), "utf8")).toHaveLength(1_000_001);
+  } finally {
+    state.close();
+  }
+
+  // A blocked (not error) settlement leaves the step resumable.
+  await api(f.socket, f.claude, "task.resume", { goal_id: f.goalId, step_id: sent.step_id });
+  const resumed = await api(f.socket, f.codex, "task.show", { goal_id: f.goalId, task_id: sent.task_id });
+  expect(resumed.task.status).toBe("active");
+  expect(resumed.steps[0].status).toBe("ready");
+});
+
 test("v1 执行器: 决定步骤输出缺少 DECISION 时报告阻塞", async () => {
   const f = await fixture();
   const gpt = await newContext(f.socket);

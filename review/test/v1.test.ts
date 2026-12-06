@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, test } from "vitest";
 import { openWeftDatabase } from "../../src/v1/app.js";
 import { call } from "../../src/v1/client.js";
+import { ensureContext } from "../../src/v1/context.js";
 import { startServer, type ServerHandle } from "../../src/v1/server.js";
 
 const homes: string[] = [];
@@ -115,10 +116,16 @@ test("v1: Goal 创建、发现、加入与身份恢复", async () => {
   // A different session cannot take over a name without explicit recovery.
   await expectError(api(socket, c, "goal.join", { goal_id: created.goal_id, name: "claude" }), "NAME_IN_USE");
 
-  // Explicit local recovery keeps the immutable member ID and revokes the old credential.
+  // The same chat also created another goal; recovering this one must not
+  // invalidate the context or its other memberships.
+  const otherGoal = await api(socket, b, "goal.create", { title: "另一个目标", name: "claude", key: "g2" });
+  // Explicit local recovery keeps the immutable member ID and moves only this
+  // Goal's binding.
   const recovered = await api(socket, c, "goal.join", { goal_id: created.goal_id, name: "claude", recover: true });
   expect(recovered.member_id).toBe(joinedB.member_id);
-  await expectError(api(socket, b, "status", { goal_id: created.goal_id }), "NO_CONTEXT");
+  await expectError(api(socket, b, "status", { goal_id: created.goal_id }), "NOT_A_MEMBER");
+  const otherStatus = await api(socket, b, "status", { goal_id: otherGoal.goal_id });
+  expect(otherStatus.goal).toMatchObject({ goal_id: otherGoal.goal_id, member_name: "claude" });
 
   // Unknown goal and invalid names are rejected.
   await expectError(api(socket, c, "goal.join", { goal_id: "missing", name: "claude" }), "UNKNOWN_GOAL");
@@ -578,5 +585,70 @@ test("v1 schema: 阶段①旧库的步骤表在原位升级为可空接收者", 
     expect(Number((reopened.prepare("SELECT COUNT(*) AS n FROM steps").get() as any).n)).toBe(2);
   } finally {
     reopened.close();
+  }
+});
+
+test("v1: 并发首次初始化同一上下文只产生一个身份", async () => {
+  const home = tempHome();
+  const server = await start(home);
+  const file = path.join(home, "contexts", "race");
+  const [first, second] = await Promise.all([
+    ensureContext(file, server.socketPath),
+    ensureContext(file, server.socketPath),
+  ]);
+  expect(first.data.context_id).toBe(second.data.context_id);
+  expect(JSON.parse(readFileSync(file, "utf8")).context_id).toBe(first.data.context_id);
+});
+
+test("v1: 服务端跨分片解码请求中的多字节字符", async () => {
+  const home = tempHome();
+  const server = await start(home);
+  const context = await newContext(server.socketPath);
+  const request = Buffer.from(JSON.stringify({
+    command: "goal.create",
+    auth: authOf(context),
+    payload: { title: "中文标题测试", name: "codex", key: "utf8-1" },
+  }) + "\n");
+  // Split inside the first three-byte character so neither read is valid UTF-8.
+  const split = request.indexOf(Buffer.from("中")) + 1;
+  const response = await new Promise<string>((resolve, reject) => {
+    const socket = net.connect(server.socketPath, () => {
+      socket.write(request.subarray(0, split));
+      setTimeout(() => socket.write(request.subarray(split)), 20);
+    });
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    socket.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    socket.on("error", reject);
+  });
+  const parsed = JSON.parse(response.trim());
+  expect(parsed.ok).toBe(true);
+  expect(parsed.result.title).toBe("中文标题测试");
+});
+
+test("v1: 客户端跨分片解码服务端响应中的多字节字符", async () => {
+  const home = tempHome();
+  const socketFile = path.join(home, "mock.sock");
+  const payload = Buffer.from(JSON.stringify({
+    ok: true,
+    result: { title: "服务端中文响应" },
+  }) + "\n");
+  const split = payload.indexOf(Buffer.from("服")) + 1;
+  const mock = net.createServer((connection) => {
+    connection.once("data", () => {
+      connection.write(payload.subarray(0, split));
+      setTimeout(() => {
+        connection.write(payload.subarray(split));
+        connection.end();
+      }, 20);
+    });
+    connection.on("error", () => {});
+  });
+  await new Promise<void>((resolve) => mock.listen(socketFile, resolve));
+  try {
+    const result = await call("anything", { socket: socketFile });
+    expect((result as { title: string }).title).toBe("服务端中文响应");
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
   }
 });

@@ -399,9 +399,10 @@ export class Weft {
         if (!recover) {
           throw new WeftError("NAME_IN_USE", `名称 ${name} 已被其他绑定占用；本机可用 goal join --recover 显式恢复`);
         }
-        // Rebind the same immutable member ID to this context and kill the old credential.
+        // Rebind the same immutable member ID to this context. Only this
+        // Goal's binding moves: revoking the whole old context would cut off
+        // every other Goal that same chat had joined.
         this.db.prepare("UPDATE members SET context_id=? WHERE id=?").run(ctx.id, taken.id);
-        this.db.prepare("UPDATE contexts SET revoked_at=? WHERE id=? AND id<>?").run(nowISO(), taken.context_id, ctx.id);
         return { goal_id: goal.id, member_id: taken.id, member_name: taken.name };
       }
       const memberId = newId();
@@ -949,31 +950,44 @@ export class Weft {
    * Resolves and pins the material set of a plan step from the frozen plan.
    * Shared by unlock and resume so a structural failure (missing input or a
    * failed independence check) can never be bypassed by resuming the step.
+   * Inputs already pinned are authoritative: rework rounds pin the rejected
+   * version and the review opinion on top of the plan's own inputs, and a
+   * block/resume must not shrink that set back to the plan list.
    */
   private fixInputs(task: TaskRow, step: StepRow): string | null {
     const planStep = this.planOf(task)?.steps.find((entry) => entry.key === step.key);
     if (!planStep) return null;
-    const inputIds = new Set<string>();
-    for (const inputKey of planStep.inputs) {
-      const artifact = this.latestSubmittedArtifact(task.id, inputKey);
-      if (!artifact) return `输入缺失：${inputKey}`;
-      inputIds.add(artifact.id);
+    const pinned = this.inputIds(step.id);
+    if (pinned.length === 0) {
+      const inputIds = new Set<string>();
+      for (const inputKey of planStep.inputs) {
+        const artifact = this.latestSubmittedArtifact(task.id, inputKey);
+        if (!artifact) return `输入缺失：${inputKey}`;
+        inputIds.add(artifact.id);
+      }
+      if (planStep.independent_of) {
+        const independent = this.latestSubmittedArtifact(task.id, planStep.independent_of);
+        if (!independent) return `独立审核输入缺失：${planStep.independent_of}`;
+        if (independent.author_member_id === step.assignee_member_id) {
+          return `独立审核失败：审核者与 ${planStep.independent_of} 的作者相同`;
+        }
+      }
+      for (const artifactId of inputIds) {
+        this.db.prepare("INSERT INTO step_inputs (step_id, artifact_id) VALUES (?, ?)").run(step.id, artifactId);
+      }
+      return null;
     }
     if (planStep.independent_of) {
-      const pinned = this.db.prepare(`SELECT ar.author_member_id AS author_member_id
-        FROM steps s JOIN attempts a ON a.step_id = s.id AND a.status='submitted'
-        JOIN artifacts ar ON ar.id = a.artifact_id
-        WHERE s.task_id=? AND s.key=? AND s.status='submitted'
-        ORDER BY s.round DESC LIMIT 1`).get(task.id, planStep.independent_of) as unknown as
+      const independent = this.db.prepare(`SELECT ar.author_member_id AS author_member_id
+        FROM step_inputs si JOIN artifacts ar ON ar.id = si.artifact_id
+        JOIN steps s ON s.id = ar.source_step_id
+        WHERE si.step_id=? AND s.task_id=? AND s.key=?
+        ORDER BY s.round DESC LIMIT 1`).get(step.id, task.id, planStep.independent_of) as unknown as
         { author_member_id: string } | undefined;
-      if (!pinned) return `独立审核输入缺失：${planStep.independent_of}`;
-      if (pinned.author_member_id === step.assignee_member_id) {
+      if (!independent) return `独立审核输入缺失：${planStep.independent_of}`;
+      if (independent.author_member_id === step.assignee_member_id) {
         return `独立审核失败：审核者与 ${planStep.independent_of} 的作者相同`;
       }
-    }
-    this.db.prepare("DELETE FROM step_inputs WHERE step_id=?").run(step.id);
-    for (const artifactId of inputIds) {
-      this.db.prepare("INSERT INTO step_inputs (step_id, artifact_id) VALUES (?, ?)").run(step.id, artifactId);
     }
     return null;
   }

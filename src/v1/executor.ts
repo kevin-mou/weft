@@ -540,8 +540,16 @@ async function settle(
         receipt = JSON.stringify(result);
         ctx.log(`weft run: 已提交 attempt ${record.attempt_id}`);
       } catch (error) {
-        if (error instanceof WeftError
-          && ["STALE_ATTEMPT", "SUBMISSION_CONFLICT", "NOT_READY", "NOT_A_MEMBER", "INVALID_REQUEST"].includes(error.code)) {
+        if (error instanceof WeftError && error.code === "INVALID_REQUEST") {
+          // The server rejected the produced result itself (for example an
+          // oversized deliverable). That is deterministic but recoverable:
+          // report a block so the step can be resumed, and keep the captured
+          // stdout on disk for the operator.
+          status = "blocked";
+          reason = `提交被拒：${error.message}（输出保留在 ${record.stdout_path}）`;
+          await blockAttempt(ctx, record.attempt_id, reason);
+        } else if (error instanceof WeftError
+          && ["STALE_ATTEMPT", "SUBMISSION_CONFLICT", "NOT_READY", "NOT_A_MEMBER"].includes(error.code)) {
           status = "error";
           reason = error.message;
           ctx.log(`weft run: attempt ${record.attempt_id} 提交被拒：${error.message}`);

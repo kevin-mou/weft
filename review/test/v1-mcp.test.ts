@@ -50,12 +50,12 @@ async function connect(home: string, contextPath: string | undefined): Promise<C
   return client;
 }
 
-async function tool(client: Client, name: string, args: object = {}): Promise<any> {
+async function tool(client: Client, name: string, args: Record<string, unknown> = {}): Promise<any> {
   const result = await client.callTool({ name, arguments: args });
   return JSON.parse(String((result.content as Array<{ type: string; text: string }>)[0].text));
 }
 
-async function errorOf(client: Client, name: string, args: object = {}): Promise<any> {
+async function errorOf(client: Client, name: string, args: Record<string, unknown> = {}): Promise<any> {
   const result = await client.callTool({ name, arguments: args });
   expect(result.isError).toBe(true);
   return JSON.parse(String((result.content as Array<{ type: string; text: string }>)[0].text)).error;
