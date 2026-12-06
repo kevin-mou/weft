@@ -77,7 +77,9 @@ node dist/src/cli.js artifact read RESULT_ID
 
 ## 5. 让已打开的 Claude Code 会话接单
 
-保留一个单独的 Claude Code 聊天绑定。已有成员 `claude` 时，复用该成员原有的上下文路径。首次加入才创建新绑定。建议先在独立测试 Goal 验收，避免自动触发现有待办。
+自动接单依赖 Claude Code 的 Channel 通知，**只在终端里以交互方式启动的 CLI 会话生效**。桌面 App 的 Code 标签页不适用：它以非交互模式（stream-json）驱动 Claude Code，官方规定开发版 Channel 只能在交互式会话中加载（`-p` / Agent SDK 模式下启动参数被忽略），通知会被宿主静默丢弃——表现为任务一直停在待领取，会话里看不到 `<channel>` 消息。桌面 App 会话只能像手动成员一样用 `weft_inbox` 主动查收件箱接单。
+
+保留一个单独的 CLI 会话绑定。已有成员 `claude` 时，复用该成员原有的上下文路径。首次加入才创建新绑定。建议先在独立测试 Goal 验收，避免自动触发现有待办。
 
 从 Weft 源码目录注册专用 MCP 入口。下面的项目级配置注册一次，随后启动指定的 Claude Code 聊天。
 
@@ -91,7 +93,9 @@ claude mcp add --scope local --transport stdio weft-channel -- \
 claude --dangerously-load-development-channels server:weft-channel
 ```
 
-启动时按 Claude Code 提示确认开发 Channel。保持该聊天打开，在发送方给 `claude` 派一个无需额外权限的短任务。验收时查看任务从待领取变为执行中，并能从同一个任务 ID 读取结果。这个入口按当前 Goal 投递，每条通知只带 Goal ID 和步骤 ID。任务正文、领取、提交和阻塞仍走原有 MCP 工具。关闭会话期间任务留在收件箱，重开同一绑定可补收就绪任务。已经领取的步骤可在 `weft_inbox` 中找回原 attempt。启动独立执行器时仍使用另一个成员名和上下文。[Claude Code Channels 配置参考](https://code.claude.com/docs/en/channels-reference)
+启动时按 Claude Code 提示确认开发 Channel。可再加 `--allowedTools "mcp__weft__weft_task_claim,mcp__weft__weft_task_submit,mcp__weft__weft_inbox,mcp__weft__weft_status"` 预放行领取和提交工具，避免接单时弹权限确认。保持该会话打开，在发送方给 `claude` 派一个无需额外权限的短任务。验收时查看任务从待领取变为执行中，并能从同一个任务 ID 读取结果。2026-12-06 用 Claude Code 2.1.337 实测：确认开发 Channel 后，就绪通知作为会话首条消息（`<channel source="weft-channel" goal_id="…" step_id="…">`）直接唤醒会话，约 2 秒自动领取、约 3.4 秒完成提交，全程无需任何手动输入。
+
+这个入口按当前 Goal 投递，每条通知只带 Goal ID 和步骤 ID。任务正文、领取、提交和阻塞仍走原有 MCP 工具。关闭会话期间任务留在收件箱，重开同一绑定可补收就绪任务。已经领取的步骤可在 `weft_inbox` 中找回原 attempt。同一成员的多个会话都注册 `--channel` 时，收不到通知的桌面会话不影响 CLI 会话接单，但建议只保留一个真正负责接单的 CLI 会话。启动独立执行器时仍使用另一个成员名和上下文。[Claude Code Channels 配置参考](https://code.claude.com/docs/en/channels-reference)
 
 ## 6. 后续自动化顺序
 
