@@ -97,7 +97,18 @@ claude --dangerously-load-development-channels server:weft-channel
 
 这个入口按当前 Goal 投递，每条通知只带 Goal ID 和步骤 ID。任务正文、领取、提交和阻塞仍走原有 MCP 工具。关闭会话期间任务留在收件箱，重开同一绑定可补收就绪任务。已经领取的步骤可在 `weft_inbox` 中找回原 attempt。同一成员的多个会话都注册 `--channel` 时，收不到通知的桌面会话不影响 CLI 会话接单，但建议只保留一个真正负责接单的 CLI 会话。启动独立执行器时仍使用另一个成员名和上下文。[Claude Code Channels 配置参考](https://code.claude.com/docs/en/channels-reference)
 
-## 6. 后续自动化顺序
+## 6. 只读观察台（`weft ui`）
+
+`weft ui` 启动一个本机只读页面，用来查看进度而不是操作任务：左侧列出当前上下文可见的全部 Goal，右侧有参与者、任务（点开可看步骤、执行尝试和产物）与事件日志三个页签，每 3 秒自动刷新，可暂停。
+
+```sh
+export WEFT_CONTEXT="$HOME/.weft/contexts/weft-collab"   # 以哪个聊天/成员身份观察
+node dist/src/cli.js ui                                  # 打印带访问令牌的完整 URL
+```
+
+默认绑定 `127.0.0.1` 的随机端口，打开终端打印的完整 URL 即可（令牌只在此 URL 中，API 请求需要它；令牌随进程退出失效）。`--port N` 固定端口，`--context PATH` 覆盖上下文。页面只读：能否看到明细取决于该上下文是否已加入对应 Goal；未加入时只显示 Goal 标题，明细接口返回 `NOT_A_MEMBER`。领取和提交仍用 CLI 或 MCP。
+
+## 7. 后续自动化顺序
 
 T3 提供独立的发起、等待和查看动作，并通过各工具的适配器执行任务。Weft 采用同样的动作边界。CLI 和 MCP 都能派工，执行器负责开工和回传，`task wait` 让调用方按稳定的任务 ID 跟进。[T3 外部接入与脚本命令](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md)
 

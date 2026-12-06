@@ -7,10 +7,11 @@ import { WeftError } from "./errors.js";
 import { runExecutor } from "./executor.js";
 import { migrateLegacy, type MigrationReport } from "./migrate.js";
 import { runMcp } from "./mcp.js";
+import { runUi } from "./ui.js";
 import type { Auth } from "./protocol.js";
 import { startServer } from "./server.js";
 
-const V1_COMMANDS = new Set(["serve", "run", "mcp", "migrate", "status", "goal", "task", "inbox", "artifact", "help"]);
+const V1_COMMANDS = new Set(["serve", "run", "mcp", "ui", "migrate", "status", "goal", "task", "inbox", "artifact", "help"]);
 const GLOBAL_VALUE_FLAGS = ["context", "goal"];
 const GLOBAL_BOOL_FLAGS = ["json"];
 
@@ -18,6 +19,7 @@ const USAGE = `用法：
   weft serve
   weft run --command "<无头命令>" [--member <名称>] [--goal GOAL_ID] [--timeout MS] [--cwd DIR] [--poll MS] [--once] [--json]
   weft mcp [--context PATH] [--channel]
+  weft ui [--port N] [--host HOST] [--context PATH]
   weft migrate legacy --db <旧库路径> [--source-id <标识>] [--dry-run] [--json]
   weft status [--goal GOAL_ID] [--json]
   weft goal list [--json]
@@ -183,6 +185,8 @@ export async function runV1(argv: string[]): Promise<number> {
         return await runCommand(rest);
       case "mcp":
         return await mcpCommand(rest);
+      case "ui":
+        return await uiCommand(rest);
       case "migrate":
         return await migrateCommand(rest);
       case "help":
@@ -251,6 +255,21 @@ async function mcpCommand(args: string[]): Promise<number> {
   const context = parsed.values.get("context");
   const channel = parsed.flags.has("channel");
   await runMcp({ ...(context !== undefined && { contextPath: context }), channel });
+  return 0;
+}
+
+async function uiCommand(args: string[]): Promise<number> {
+  const usage = "weft ui [--port N] [--host HOST] [--context PATH]";
+  const parsed = parse(args, { values: ["port", "host"] });
+  requireNoPositional(parsed, usage);
+  const context = parsed.values.get("context");
+  const port = integerValue(parsed, "port");
+  const host = parsed.values.get("host");
+  await runUi({
+    ...(context !== undefined && { contextPath: context }),
+    ...(port !== undefined && { port }),
+    ...(host !== undefined && { host }),
+  });
   return 0;
 }
 

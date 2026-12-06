@@ -11,7 +11,7 @@
     "fixtures": "tsx -e \"import { setupAll } from './review/probes/setup.ts'; setupAll().cleanup();\"",
     "typecheck": "tsc --noEmit",
     "weft": "tsx src/cli.ts",
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/adapters/watchdog.mjs dist/src/adapters/watchdog.mjs",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/adapters/watchdog.mjs dist/src/adapters/watchdog.mjs && cp -R src/v1/ui dist/src/v1/ui",
     "test": "npm run build && vitest run --dir review/test",
     "prepack": "npm run build",
     "phase2:compare": "tsx review/benchmark/compare.ts"

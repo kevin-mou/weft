@@ -1,6 +1,6 @@
 # Weft 1.0 设计方案
 
-状态：v1 已实现本地单步闭环、串行编排、独立执行器、旧库迁移与 stdio MCP。CLI 支持 `task wait`，Claude Code 原会话可选择通过 `weft mcp --channel` 接入。其他宿主的原会话唤醒、远程入口和生产库切换分别验收。[使用指南](weft-使用指南.md)
+状态：v1 已实现本地单步闭环、串行编排、独立执行器、旧库迁移与 stdio MCP。CLI 支持 `task wait`，Claude Code 原会话可选择通过 `weft mcp --channel` 接入。只读观察台 `weft ui` 复用同一组应用命令展示 Goal、参与者、任务与事件日志，不写数据。其他宿主的原会话唤醒、远程入口和生产库切换分别验收。[使用指南](weft-使用指南.md)
 
 ## 1. 产品决策
 

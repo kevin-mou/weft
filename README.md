@@ -129,6 +129,22 @@ node dist/src/cli.js mcp
 
 约定：`goal_id` 省略时用上下文的当前 Goal；发送/创建复用同一个 `key` 保证幂等；错误以 `{"error":{"code","message"}}` 返回，`NO_CONTEXT` 表示该 MCP 进程没有绑定聊天上下文。云端 ChatGPT 要通过官方 Secure MCP Tunnel（或 ngrok 等）把本机 MCP 服务暴露为 HTTPS 端点后才能添加为连接器；手机版不支持自定义 MCP，个人 Pro 计划通常只允许只读工具。
 
+### 只读观察台（`weft ui`）
+
+`weft ui` 在本机启动一个只读 Web 页面：左侧列出当前上下文可见的所有 Goal，右侧查看所选 Goal 的参与者、任务与步骤明细、事件日志（收件箱投递记录）。它和 CLI、MCP 一样通过服务 socket 调用同一组应用命令，不写任何数据，不会成为第二个写入口；页面能看到的明细与当前上下文绑定的成员身份一致——未加入的 Goal 只显示标题，明细接口返回 `NOT_A_MEMBER`。
+
+- 默认只绑定 `127.0.0.1` 的随机端口。启动时打印带一次性访问令牌的完整 URL；API 请求必须携带该令牌，令牌随进程退出失效。
+- `--port N` 固定端口；`--host HOST` 改绑定地址（会暴露给局域网，谨慎使用）；`--context PATH` 或 `WEFT_CONTEXT` 指定以哪个聊天/成员身份观察。
+- 页面每 3 秒自动刷新，可暂停；点击任务行可查看指令、步骤、执行尝试与产物。
+- 页面只读：领取、提交等写操作仍走 CLI 或 MCP。
+
+```sh
+# 以当前聊天上下文启动观察台
+export WEFT_CONTEXT="$HOME/.weft/contexts/weft-collab"
+node dist/src/cli.js ui
+# 固定端口：node dist/src/cli.js ui --port 8317
+```
+
 ## 跨 App 协作目标
 
 多个会话可以加入同一目标，按协作者名称派工、交接 Markdown 文档和接收结果。协作数据保存在运行服务的本机账号下的 `~/.weft/goals/goals.sqlite`。各入口使用同一台机器和同一系统用户即可交接，纯文本协作可以从任意目录启动。安装 Node.js 24 后，在 Weft 工程执行 `npm ci` 和 `npm run build`。

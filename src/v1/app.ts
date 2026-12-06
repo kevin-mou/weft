@@ -286,6 +286,12 @@ export class Weft {
         return this.goalJoin(this.auth(request.auth), payload);
       case "goal.use":
         return this.goalUse(this.auth(request.auth), payload);
+      case "goal.members":
+        return this.goalMembers(this.auth(request.auth), payload);
+      case "goal.tasks":
+        return this.goalTasks(this.auth(request.auth), payload);
+      case "goal.events":
+        return this.goalEvents(this.auth(request.auth), payload);
       case "status":
         return this.status(this.auth(request.auth), payload);
       case "task.send":
@@ -381,6 +387,114 @@ export class Weft {
         joined: !!row.member_id,
         member_name: row.member_name,
       })),
+    };
+  }
+
+  /**
+   * Read-only observer queries for the local UI. All three require the caller
+   * to be an active member of the goal; they never mutate state.
+   */
+  private goalMembers(ctx: { id: string }, payload: Payload) {
+    const goalId = readText(payload.goal_id, "goal_id", MAX_KEY);
+    const viewer = this.memberIn(ctx.id, goalId);
+    const goal = this.goal(goalId);
+    const rows = this.db.prepare(`SELECT id, name, created_at FROM members
+      WHERE goal_id=? AND revoked_at IS NULL ORDER BY created_at ASC, name ASC`).all(goalId) as unknown as Array<{
+        id: string; name: string; created_at: string;
+      }>;
+    return {
+      goal: { goal_id: goal.id, title: goal.title, created_at: goal.created_at },
+      viewer: { member_id: viewer.id, name: viewer.name },
+      members: rows.map((row) => ({
+        member_id: row.id,
+        name: row.name,
+        joined_at: row.created_at,
+        creator: row.id === goal.creator_member_id,
+      })),
+    };
+  }
+
+  private goalTasks(ctx: { id: string }, payload: Payload) {
+    const goalId = readText(payload.goal_id, "goal_id", MAX_KEY);
+    this.memberIn(ctx.id, goalId);
+    const goal = this.goal(goalId);
+    const tasks = this.db.prepare("SELECT * FROM tasks WHERE goal_id=? ORDER BY created_at DESC, id DESC")
+      .all(goalId) as unknown as TaskRow[];
+    const steps = this.db.prepare(`SELECT s.id, s.task_id, s.seq, s.key, s.role, s.status, s.round,
+        s.decision, s.reason, s.ready_at, s.updated_at, s.assignee_member_id, m.name AS assignee_name
+      FROM steps s LEFT JOIN members m ON m.id = s.assignee_member_id
+      WHERE s.task_id IN (SELECT id FROM tasks WHERE goal_id=?)
+      ORDER BY s.task_id, s.round ASC, s.seq ASC`).all(goalId) as unknown as Array<{
+        id: string; task_id: string; seq: number; key: string | null; role: string; status: string;
+        round: number; decision: number; reason: string | null; ready_at: string | null;
+        updated_at: string; assignee_member_id: string | null; assignee_name: string | null;
+      }>;
+    const names = new Map<string, string>();
+    for (const row of this.db.prepare("SELECT id, name FROM members WHERE goal_id=?").all(goalId) as unknown as Array<{
+      id: string; name: string;
+    }>) names.set(row.id, row.name);
+    const byTask = new Map<string, typeof steps>();
+    for (const step of steps) {
+      const list = byTask.get(step.task_id) ?? [];
+      list.push(step);
+      byTask.set(step.task_id, list);
+    }
+    return {
+      goal: { goal_id: goal.id, title: goal.title, created_at: goal.created_at },
+      tasks: tasks.map((task) => ({
+        task_id: task.id,
+        title: task.title,
+        instruction: task.instruction,
+        status: task.status,
+        round: task.round,
+        created_at: task.created_at,
+        completed_at: task.completed_at,
+        sender: names.get(task.sender_member_id) ?? task.sender_member_id,
+        steps: (byTask.get(task.id) ?? []).map((step) => ({
+          step_id: step.id,
+          seq: step.seq,
+          key: step.key,
+          role: step.role,
+          status: step.status,
+          round: step.round,
+          decision: step.decision === 1,
+          assignee: step.assignee_name ?? null,
+          reason: step.reason,
+          ready_at: step.ready_at,
+          updated_at: step.updated_at,
+        })),
+      })),
+    };
+  }
+
+  private goalEvents(ctx: { id: string }, payload: Payload) {
+    const goalId = readText(payload.goal_id, "goal_id", MAX_KEY);
+    this.memberIn(ctx.id, goalId);
+    const after = payload.after === undefined ? 0 : readInteger(payload.after, "after", 0);
+    const limit = Math.min(readInteger(payload.limit, "limit", 200, 1), 500);
+    const rows = this.db.prepare(`SELECT mb.seq, mb.kind, mb.task_id, mb.step_id, mb.artifact_id,
+        mb.round, mb.message, mb.created_at, m.id AS member_id, m.name AS member_name
+      FROM mailbox mb JOIN members m ON m.id = mb.member_id
+      WHERE mb.goal_id=? AND mb.seq > ?
+      ORDER BY mb.seq ASC LIMIT ?`).all(goalId, after, limit) as unknown as Array<{
+        seq: number; kind: string; task_id: string | null; step_id: string | null;
+        artifact_id: string | null; round: number | null; message: string | null;
+        created_at: string; member_id: string; member_name: string;
+      }>;
+    return {
+      goal: { goal_id: goalId, title: this.goal(goalId).title },
+      events: rows.map((row) => ({
+        seq: row.seq,
+        kind: row.kind,
+        task_id: row.task_id,
+        step_id: row.step_id,
+        artifact_id: row.artifact_id,
+        round: row.round,
+        message: row.message,
+        recipient: { member_id: row.member_id, name: row.member_name },
+        created_at: row.created_at,
+      })),
+      next_cursor: rows.length ? rows[rows.length - 1].seq : after,
     };
   }
 
