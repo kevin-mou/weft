@@ -89,6 +89,41 @@ node dist/src/cli.js migrate legacy --db "$HOME/.weft/goals/goals.sqlite" --sour
 - 旧记录中无人接收的步骤保持「待指定成员」；由该 Goal 的创建者执行 `weft task bind <step_id> --to <名称>` 补全，满足前序条件和原流程的独立审核约束后才可领取。已运行的执行尝试仅登记状态，原成员用 `goal join --recover` 恢复绑定后显式认领才能继续，服务不会自动重派。
 - 导入完成后，各成员在自己的上下文里用 `weft goal join <goal_id> --as <名称> --recover` 恢复原身份。
 
+### MCP 接入（`weft mcp`）
+
+`weft mcp` 启动一个 stdio MCP 服务，把 v1 应用命令暴露给支持 MCP 的宿主（ChatGPT 桌面版、Claude、Codex 等）。它和 CLI 一样通过服务 socket 调用同一组命令，不是第二写入口；身份仍来自该聊天独立的上下文文件。
+
+```sh
+# 每个聊天一个上下文；MCP 服务启动时读取它
+export WEFT_CONTEXT="$HOME/.weft/contexts/chatgpt-a"
+node dist/src/cli.js mcp
+# 也可以显式指定：node dist/src/cli.js mcp --context "$HOME/.weft/contexts/chatgpt-a"
+```
+
+宿主侧把该命令配置为 MCP server（stdio），例如：
+
+```json
+{
+  "mcpServers": {
+    "weft": {
+      "command": "node",
+      "args": ["/path/to/weft/dist/src/cli.js", "mcp"],
+      "env": { "WEFT_CONTEXT": "/Users/you/.weft/contexts/chatgpt-a" }
+    }
+  }
+}
+```
+
+工具一览：
+
+- 身份与 Goal：`weft_status`、`weft_goal_list`、`weft_goal_create`、`weft_goal_join`、`weft_goal_use`
+- 收发：`weft_inbox`（只读，支持 `after`+`wait` 长轮询）、`weft_task_send`、`weft_task_create`（多步计划）、`weft_task_show`
+- 执行：`weft_task_claim`、`weft_task_submit`（Markdown 或 repo+SHA，决定步骤带 `decision`）、`weft_task_block`、`weft_task_resume`
+- 流程管理：`weft_task_retry`、`weft_task_cancel`、`weft_task_bind`（旧库导入的空缺接收者）
+- 产物：`weft_artifact_put`、`weft_artifact_read`
+
+约定：`goal_id` 省略时用上下文的当前 Goal；发送/创建复用同一个 `key` 保证幂等；错误以 `{"error":{"code","message"}}` 返回，`NO_CONTEXT` 表示该 MCP 进程没有绑定聊天上下文。云端 ChatGPT 要通过官方 Secure MCP Tunnel（或 ngrok 等）把本机 MCP 服务暴露为 HTTPS 端点后才能添加为连接器；手机版不支持自定义 MCP，个人 Pro 计划通常只允许只读工具。
+
 ## 跨 App 协作目标
 
 多个会话可以加入同一目标，按协作者名称派工、交接 Markdown 文档和接收结果。协作数据保存在运行服务的本机账号下的 `~/.weft/goals/goals.sqlite`。各入口使用同一台机器和同一系统用户即可交接，纯文本协作可以从任意目录启动。安装 Node.js 24 后，在 Weft 工程执行 `npm ci` 和 `npm run build`。
